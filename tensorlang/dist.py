@@ -14,12 +14,15 @@ DistError on every rank that is still alive, instead of leaving them waiting.
 This module imports no CUDA code, so a launcher process can use it without creating a GPU context.
 
 Environment: RANK, WORLD_SIZE, LOCAL_RANK (defaults 0, 1, 0), MASTER_ADDR (127.0.0.1), MASTER_PORT (29500) and
-TENSORLANG_DIST_TIMEOUT (seconds, default 120) for connecting and for each wait on a peer.
+TENSORLANG_DIST_TIMEOUT (seconds, default 120) for connecting and for each wait on a peer. With TENSORLANG_DIST_PROFILE=1
+every process prints, when it exits, how long its gradient exchanges took (see average_gradients).
 """
+import atexit
 import json
 import os
 import socket
 import struct
+import sys
 import time
 
 import numpy as np
@@ -158,15 +161,15 @@ def _check_args(op, arr, red=None, src=None, axis=None, world_size=1):
 
 def _reduce(arrays, red):
     acc = arrays[0].copy()
-    for a in arrays[1:]:
+    for a in arrays[1:]:                      # in place: same operations in the same rank order, no new array per rank
         if red in ("sum", "mean"):
-            acc = np.add(acc, a)
+            np.add(acc, a, out=acc)
         elif red == "max":
-            acc = np.maximum(acc, a)
+            np.maximum(acc, a, out=acc)
         else:
-            acc = np.minimum(acc, a)
+            np.minimum(acc, a, out=acc)
     if red == "mean":
-        acc = (acc / len(arrays)).astype(acc.dtype)
+        acc = np.divide(acc, len(arrays)).astype(acc.dtype, copy=False)
     return acc
 
 
@@ -280,7 +283,7 @@ class HostComm:
             raise DistError(f"out of step with rank 0: expected reply #{seq}, got #{reply.get('seq')}")
         if "dtype" not in reply:
             return None
-        return _to_array(payload, reply["dtype"], reply["shape"]).copy()
+        return _to_array(payload, reply["dtype"], reply["shape"])    # backed by a bytearray only this call holds
 
     def _coordinate(self, op, seq, meta, arr):
         requests = {0: (meta, arr)}
@@ -440,6 +443,8 @@ def get():
 
 def shutdown():
     global _comm
+    if _PROFILE:
+        profile_report()
     if _comm is not None:
         _comm.close()
         _comm = None
@@ -448,6 +453,62 @@ def shutdown():
 # ----------------------------------------------------------------------------------------------------------------
 # Gradient averaging (data-parallel step)
 # ----------------------------------------------------------------------------------------------------------------
+
+_PROFILE = os.environ.get("TENSORLANG_DIST_PROFILE") == "1"
+_prof = {"calls": 0, "pack": 0.0, "reduce": 0.0, "reduce_min": float("inf"), "unpack": 0.0,
+         "bytes_min": None, "bytes_max": 0, "last_start": None, "intervals": []}
+
+
+def _record(start, pack, reduce_, unpack, nbytes):
+    if _prof["calls"] == 0:
+        atexit.register(profile_report)
+    _prof["calls"] += 1
+    _prof["pack"] += pack
+    _prof["reduce"] += reduce_
+    _prof["reduce_min"] = min(_prof["reduce_min"], reduce_)
+    _prof["unpack"] += unpack
+    _prof["bytes_min"] = nbytes if _prof["bytes_min"] is None else min(_prof["bytes_min"], nbytes)
+    _prof["bytes_max"] = max(_prof["bytes_max"], nbytes)
+    if _prof["last_start"] is not None and len(_prof["intervals"]) < 100000:
+        _prof["intervals"].append(start - _prof["last_start"])     # time between two exchanges: one step of the program
+    _prof["last_start"] = start
+
+
+def _describe_exchange(names, arrays, wide):
+    """One line, printed on the first exchange of a profiled run: how many tensors, in which dtype, and the largest few."""
+    order = sorted(range(len(names)), key=lambda i: -arrays[i].size)[:8]
+    dtypes = sorted({a.dtype.name for a in arrays})
+    big = ", ".join(f"{names[i]} {tuple(arrays[i].shape)} {arrays[i].dtype.name}" for i in order)
+    print(f"[dist rank {env_info()[0]}] exchange set: {len(names)} tensors ({', '.join(dtypes)}), sent as {np.dtype(wide).name}, "
+          f"{sum(a.size for a in arrays):,} elements; largest: {big}", file=sys.stderr, flush=True)
+
+
+def profile_report(file=None):
+    """Print the gradient-exchange timings gathered with TENSORLANG_DIST_PROFILE=1 (once; also run at exit).
+
+    The all_reduce time of a rank includes waiting for the other ranks to arrive, so a rank that is early reports a long
+    all_reduce and the slower rank a short one. The minimum over all calls is close to the cost of the transfer alone.
+    The size is shown as a range when it changed between exchanges. The step interval is the time between the starts of
+    two consecutive exchanges, which is one step of the program when there is one backward() per step: it leaves out
+    start-up, so it is a cleaner step time than the difference of two whole runs."""
+    n = _prof["calls"]
+    if not n:
+        return
+    rank = env_info()[0]
+    ms = lambda total: 1e3 * total / n
+    lo, hi = _prof["bytes_min"], _prof["bytes_max"]
+    size = f"{hi / 1e6:.2f} MB" if lo == hi else f"{lo / 1e6:.2f} to {hi / 1e6:.2f} MB (the size changed)"
+    line = (f"[dist rank {rank}] {n} gradient exchanges of {size}: per exchange "
+            f"pack {ms(_prof['pack']):.2f} ms, all_reduce {ms(_prof['reduce']):.2f} ms (fastest {1e3 * _prof['reduce_min']:.2f} ms), "
+            f"unpack {ms(_prof['unpack']):.2f} ms")
+    steps = sorted(_prof["intervals"])
+    if len(steps) >= 3:
+        pick = lambda q: 1e3 * steps[min(len(steps) - 1, int(q * len(steps)))]
+        line += f"; step interval median {pick(0.5):.1f} ms (10th to 90th percentile {pick(0.1):.1f} to {pick(0.9):.1f})"
+    print(line, file=file or sys.stderr, flush=True)
+    _prof.update(calls=0, pack=0.0, reduce=0.0, reduce_min=float("inf"), unpack=0.0,
+                 bytes_min=None, bytes_max=0, last_start=None, intervals=[])
+
 
 def average_gradients(comm, grads, overflow=False):
     """Average gradients over all ranks and agree on the overflow flag.
@@ -459,22 +520,35 @@ def average_gradients(comm, grads, overflow=False):
     Returns (averaged, any_overflow): a new dict, and True if any rank reported overflow, so that every rank takes
     the same decision about skipping the optimizer step.
     """
+    t0 = time.perf_counter()
     names = sorted(grads)
     arrays = [np.asarray(grads[n]) for n in names]
     wide = np.float64 if any(a.dtype == np.float64 for a in arrays) else np.float32
-    parts = [a.astype(wide, copy=False).ravel() for a in arrays]
-    parts.append(np.array([1.0 if overflow else 0.0], dtype=wide))
-    summed = comm.all_reduce(np.concatenate(parts), "sum")
-    any_overflow = bool(summed[-1] > 0)
-    mean = summed[:-1] / comm.world_size
-    out, pos = {}, 0
-    for n, a in zip(names, arrays):
-        out[n] = mean[pos:pos + a.size].reshape(a.shape).astype(a.dtype)
+    if _PROFILE and _prof["calls"] == 0:
+        _describe_exchange(names, arrays, wide)
+    total = sum(a.size for a in arrays)
+    flat = np.empty(total + 1, dtype=wide)             # one pass over the data: each gradient is written straight into place
+    pos = 0
+    for a in arrays:
+        flat[pos:pos + a.size].reshape(a.shape)[...] = a
         pos += a.size
+    flat[total] = 1.0 if overflow else 0.0
+    t1 = time.perf_counter()
+    summed = comm.all_reduce(flat, "sum")
+    t2 = time.perf_counter()
+    any_overflow = bool(summed[-1] > 0)
+    mean = summed[:-1]                                  # summed is this call's own array, so it can be divided in place
+    np.divide(mean, comm.world_size, out=mean)
+    out, pos = {}, 0
+    for n, a in zip(names, arrays):                     # views of one buffer when the dtype already matches, copies otherwise
+        out[n] = mean[pos:pos + a.size].reshape(a.shape).astype(a.dtype, copy=False)
+        pos += a.size
+    if _PROFILE:
+        _record(t0, t1 - t0, t2 - t1, time.perf_counter() - t2, flat.nbytes)
     return out, any_overflow
 
 
-def sync_gradients(comm, graph, reached):
+def sync_gradients(comm, graph, reached, only=None):
     """The data-parallel step after a backward pass: average the gradients the executor is about to use across all
     ranks, and make the graph's overflow flag the same on every rank.
 
@@ -485,9 +559,14 @@ def sync_gradients(comm, graph, reached):
     DistError naming the mismatch. Averaging happens before the loss scale is divided out, which is fine because the
     scale evolves only from the shared flag and so is identical on every rank.
 
+    `only`, when given, limits the exchange to those names (every rank must pass the same set, and a rank that does not
+    fails with a DistError). Gradients outside it stay as this rank computed them. The overflow flag is exchanged either
+    way, even when the set is empty. `only=None` exchanges every gradient the executor will write, as before.
+
     Returns the sorted names that were exchanged."""
     names = sorted(n for n in graph.requires_grad
-                   if n in graph.gradients and not graph.keeps_previous_gradient(n, reached))
+                   if n in graph.gradients and not graph.keeps_previous_gradient(n, reached)
+                   and (only is None or n in only))
     averaged, any_overflow = average_gradients(
         comm, {n: graph.gradients[n] for n in names}, overflow=graph.overflow_detected)
     graph.gradients.update(averaged)

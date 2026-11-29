@@ -992,7 +992,7 @@ class ExecutionMixin:
                 if self.world_size > 1:
                     # Data-parallel run: average the gradients across ranks and agree on the overflow flag, before
                     # anything below reads either (see tensorlang/dist.py, sync_gradients).
-                    self._ddp_sync_gradients(reached)
+                    self._ddp_sync_gradients(reached, env)
 
                 # Overflow detection
                 overflow = self.comp_graph.overflow_detected
@@ -1033,7 +1033,7 @@ class ExecutionMixin:
 
                             if grad_tensor_name in gpu_allocs:
                                 cuda.memcpy_htod(gpu_allocs[grad_tensor_name], grad_tensor)
-                            else:
+                            elif self._upload_all_gradients():
                                 gpu_allocs[grad_tensor_name] = cuda.mem_alloc(grad_tensor.nbytes)
                                 cuda.memcpy_htod(gpu_allocs[grad_tensor_name], grad_tensor)
 
@@ -1396,8 +1396,29 @@ class ExecutionMixin:
             self._dist_comm = dist.init()
         return self._dist_comm
 
-    def _ddp_sync_gradients(self, reached):
-        dist.sync_gradients(self._ddp_comm(), self.comp_graph, reached)
+    @staticmethod
+    def _upload_all_gradients():
+        # A gradient buffer that does not exist when the program is compiled cannot be an argument of any kernel: the
+        # optimizers read `<w>_grad` of tensors declared `with grad`, and those buffers are made at compile time. The
+        # gradients of derived tensors therefore stay on the host (they are still recorded in `tensors` and `env`) and
+        # are neither allocated nor uploaded on every step. TENSORLANG_GRAD_UPLOAD=all restores the old behaviour.
+        return os.environ.get("TENSORLANG_GRAD_UPLOAD") == "all"
+
+    def _ddp_sync_gradients(self, reached, env):
+        # Exchange only the gradients a program can name: `<tensor>_grad` exists for every `with grad` tensor. The
+        # gradients of tensors derived from them are intermediate values of the backward pass; averaging them costs
+        # bytes (184 tensors, 8.15 MB against 69 and 3.47 MB for the micro-GPT) and nothing reads them.
+        # The set is taken at the first exchange and kept: at that point env holds `<name>_grad` for exactly the
+        # declared tensors, but after every backward pass the executor adds one for every tracked tensor.
+        # TENSORLANG_DDP_ALL_GRADIENTS=1 restores the old behaviour (every gradient the executor writes).
+        only = None
+        if os.environ.get("TENSORLANG_DDP_ALL_GRADIENTS") != "1":
+            only = getattr(self, "_ddp_parameter_grads", None)
+            if only is None:
+                found = {n for n in self.comp_graph.requires_grad if f"{n}_grad" in env}
+                if found:       # none found: exchange everything now and look again next time, never skip silently
+                    only = self._ddp_parameter_grads = frozenset(found)
+        dist.sync_gradients(self._ddp_comm(), self.comp_graph, reached, only=only)
 
     def _ddp_broadcast_parameters(self, tensors):
         dist.broadcast_parameters(self._ddp_comm(), tensors, self.requires_grad_tensors)
@@ -1431,7 +1452,7 @@ class ExecutionMixin:
             reached = self.comp_graph.reachable_tensors(loss_name, self.comp_graph.active_branch_path)
 
             if self.world_size > 1:
-                self._ddp_sync_gradients(reached)       # before the gradients are cached, scaled or checked below
+                self._ddp_sync_gradients(reached, env)       # before the gradients are cached, scaled or checked below
 
             for grad_name in self.comp_graph.requires_grad:
                 if grad_name not in self.comp_graph.gradients:
@@ -1472,7 +1493,7 @@ class ExecutionMixin:
                     tensors[grad_tensor_name] = grad_tensor
                     if grad_tensor_name in gpu_allocs:
                         cuda.memcpy_htod(gpu_allocs[grad_tensor_name], grad_tensor)
-                    else:
+                    elif self._upload_all_gradients():
                         gpu_allocs[grad_tensor_name] = cuda.mem_alloc(grad_tensor.nbytes)
                         cuda.memcpy_htod(gpu_allocs[grad_tensor_name], grad_tensor)
                     if grad_tensor.dtype == np.float16:
