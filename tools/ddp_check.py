@@ -4,9 +4,11 @@
     python3 tools/ddp_check.py                         # 2 ranks on 2 GPUs, both backward modes
     python3 tools/ddp_check.py --ranks 4 --same-gpu    # development: 4 ranks on one GPU
     python3 tools/ddp_check.py --backward gpu          # only with TENSORLANG_GPU_BACKWARD=1
+    python3 tools/ddp_check.py --optimizer adam        # Adam instead of plain SGD (sgd, adam or both)
+    python3 tools/ddp_check.py --model gpt             # the micro-GPT of make_micro_gpt_train.py, one sequence per rank
     python3 tools/ddp_check.py --keep                  # leave build/ddp_check and the cache outputs for inspection
 
-It builds a small regression problem (a two-layer network with a GELU, mean-squared-error loss, plain SGD), writes the
+It builds a small regression problem (a two-layer network with a GELU, mean-squared-error loss, plain SGD or Adam), writes the
 whole batch and its shards to build/ddp_check/, and generates two programs that differ only in file paths and batch size:
 
     full.tl   one process, the whole batch
@@ -27,6 +29,7 @@ Exit status 0 if every check passes. Run it from the repository root (it changes
 import argparse
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -39,7 +42,14 @@ ROOT = Path(__file__).resolve().parent.parent
 N_ROWS, D_IN, D_HID = 64, 8, 16
 STEPS, LR = 5, 0.1
 SEED = 1234
-TOL_DDP_VS_SINGLE = 1e-4          # norm-wise relative difference: float32 rounding after a few steps
+STEPS_ADAM, LR_ADAM = 5, 0.02     # Adam moves every weight by about lr per step, so a smaller rate than SGD
+BETA1, BETA2, EPS = 0.9, 0.999, 1e-8   # the compiler's defaults for adam(param, param_grad, lr)
+OPTIMIZERS = ("sgd", "adam")
+# norm-wise relative difference between N ranks on shards and one process on the whole batch.
+# SGD: float32 rounding only (observed about 5e-8). Adam: not measured yet; it divides by sqrt(v), which amplifies
+# rounding differences in elements whose gradient is close to zero, so start loose and tighten it from a real run.
+TOL_DDP_VS_SINGLE_BY_OPTIMIZER = {"sgd": 1e-6, "adam": 1e-4}
+TOL_DDP_VS_SINGLE = TOL_DDP_VS_SINGLE_BY_OPTIMIZER["sgd"]
 TOL_VS_REFERENCE = 5e-3           # looser, and informational: the GPU GELU may be a slightly different approximation
 
 _erf = np.vectorize(math.erf)
@@ -78,20 +88,31 @@ def loss_and_gradients(x, y, w1, w2):
     return float((diff ** 2).mean()), g_w1, g_w2
 
 
-def reference_train(x, y, w1, w2, steps=STEPS, lr=LR):
-    """Plain SGD in float64 on the whole batch."""
+def reference_train(x, y, w1, w2, steps=STEPS, lr=LR, optimizer="sgd"):
+    """SGD or Adam in float64 on the whole batch (Adam: bias correction on the host, eps added after the square root)."""
     x, y, w1, w2 = (np.asarray(a, dtype=np.float64) for a in (x, y, w1, w2))
-    for _ in range(steps):
-        _, g1, g2 = loss_and_gradients(x, y, w1, w2)
-        w1, w2 = w1 - lr * g1, w2 - lr * g2
-    return w1, w2
+    params = [w1, w2]
+    m = [np.zeros_like(p) for p in params]
+    v = [np.zeros_like(p) for p in params]
+    for t in range(1, steps + 1):
+        _, g1, g2 = loss_and_gradients(x, y, params[0], params[1])
+        for i, g in enumerate((g1, g2)):
+            if optimizer == "sgd":
+                params[i] = params[i] - lr * g
+            else:
+                m[i] = BETA1 * m[i] + (1.0 - BETA1) * g
+                v[i] = BETA2 * v[i] + (1.0 - BETA2) * g * g
+                m_hat = m[i] / (1.0 - BETA1 ** t)
+                v_hat = v[i] / (1.0 - BETA2 ** t)
+                params[i] = params[i] - lr * m_hat / (np.sqrt(v_hat) + EPS)
+    return params[0], params[1]
 
 
 # ----------------------------------------------------------------------------------------------------------------
 # Files and programs
 # ----------------------------------------------------------------------------------------------------------------
 
-def program_text(directory, rows, steps=STEPS, lr=LR):
+def program_text(directory, rows, steps=STEPS, lr=LR, optimizer="sgd"):
     """A TensorLang program training the network on `rows` rows loaded from `directory` ({rank} placeholders)."""
     return f'''let x: Tensor[f32, ({rows}, {D_IN})] = load("{directory}/x_{{rank}}.npy")
 let y_true: Tensor[f32, ({rows}, 1)] = load("{directory}/y_{{rank}}.npy")
@@ -103,8 +124,8 @@ for step in range({steps}) {{
     let pred = matmul(h, w2)
     let loss = mse_loss(pred, y_true)
     backward(loss)
-    sgd(w1, w1_grad, {lr})
-    sgd(w2, w2_grad, {lr})
+    {optimizer}(w1, w1_grad, {lr})
+    {optimizer}(w2, w2_grad, {lr})
 }}
 
 save(w1, "w1_final.npy")
@@ -112,7 +133,7 @@ save(w2, "w2_final.npy")
 '''
 
 
-def write_problem(root, ranks, steps=STEPS, lr=LR):
+def write_problem(root, ranks, steps=STEPS, lr=LR, optimizer="sgd"):
     """Write data and programs under root/build/ddp_check. Returns (full program path, ddp program path), relative to root."""
     if N_ROWS % ranks:
         raise ValueError(f"{N_ROWS} rows do not split evenly over {ranks} ranks")
@@ -137,8 +158,8 @@ def write_problem(root, ranks, steps=STEPS, lr=LR):
 
     rel = Path("build") / "ddp_check"
     full_tl, ddp_tl = base / "full.tl", base / f"w{ranks}.tl"
-    full_tl.write_text(program_text(str(rel / "full"), N_ROWS, steps, lr))
-    ddp_tl.write_text(program_text(str(rel / f"w{ranks}"), rows, steps, lr))
+    full_tl.write_text(program_text(str(rel / "full"), N_ROWS, steps, lr, optimizer))
+    ddp_tl.write_text(program_text(str(rel / f"w{ranks}"), rows, steps, lr, optimizer))
     return rel / "full.tl", rel / f"w{ranks}.tl"
 
 
@@ -159,10 +180,14 @@ def run_program(root, args, env, run=subprocess.run):
     return run([sys.executable, "tensorlang.py", *args], cwd=root, env=env, capture_output=True, text=True)
 
 
-def check(root, ranks, same_gpu, backward, run=subprocess.run, base_env=None):
-    """Run one mode (backward in 'numpy' or 'gpu') and return a list of (label, passed, detail, informational)."""
+def check(root, ranks, same_gpu, backward, run=subprocess.run, base_env=None, optimizer="sgd", tol=None):
+    """Run one mode (backward in 'numpy' or 'gpu', optimizer 'sgd' or 'adam') and return a list of
+    (label, passed, detail, informational). `tol` overrides the ddp-vs-single tolerance for this optimizer."""
     root = Path(root)
-    full_tl, ddp_tl = write_problem(root, ranks)
+    steps, lr = (STEPS_ADAM, LR_ADAM) if optimizer == "adam" else (STEPS, LR)
+    tolerance = tol if tol is not None else (TOL_DDP_VS_SINGLE if optimizer == "sgd"
+                                             else TOL_DDP_VS_SINGLE_BY_OPTIMIZER[optimizer])
+    full_tl, ddp_tl = write_problem(root, ranks, steps, lr, optimizer)
     env = dict(os.environ if base_env is None else base_env)
     env.pop("TENSORLANG_GPU_BACKWARD", None)
     if backward == "gpu":
@@ -194,11 +219,11 @@ def check(root, ranks, same_gpu, backward, run=subprocess.run, base_env=None):
                     f"{max(float(np.abs(per_rank[r][0] - per_rank[0][0]).max()) for r in drift):.3g})", False))
 
     worst = max(max(rel_diff(per_rank[r][i], want[i]) for i in (0, 1)) for r in range(ranks))
-    results.append(("ddp vs single", worst <= TOL_DDP_VS_SINGLE,
-                    f"worst relative difference {worst:.2e} (tolerance {TOL_DDP_VS_SINGLE:.0e})", False))
+    results.append(("ddp vs single", worst <= tolerance,
+                    f"worst relative difference {worst:.2e} (tolerance {tolerance:.0e})", False))
 
     x, y, w1, w2 = make_problem()
-    ref = reference_train(x, y, w1, w2)
+    ref = reference_train(x, y, w1, w2, steps, lr, optimizer)
     far = max(rel_diff(want[0], ref[0]), rel_diff(want[1], ref[1]))
     results.append(("vs float64 reference", far <= TOL_VS_REFERENCE,
                     f"single-process vs NumPy float64: {far:.2e} (tolerance {TOL_VS_REFERENCE:.0e}); "
@@ -209,25 +234,249 @@ def check(root, ranks, same_gpu, backward, run=subprocess.run, base_env=None):
     return results
 
 
+# ----------------------------------------------------------------------------------------------------------------
+# A transformer: the micro-GPT of tools/make_micro_gpt_train.py, one sequence per rank
+# ----------------------------------------------------------------------------------------------------------------
+#
+# That model has no batch dimension (attention is over one sequence), so there is no "whole batch" program to run on one
+# process. Instead every rank trains on its own sequence and the reference is float64 NumPy using that file's hand-written
+# backward (checked against finite differences by make_micro_gpt_train.py): each step, the mean of the per-sequence
+# gradients, then Adam. With equal-length sequences and a mean loss that mean is what data parallelism must produce.
+#
+# Two programs are run, both with the same code on every rank:
+#   gpt_grad   one step, no optimizer: every rank's <param>_grad.npy is the exchanged gradient. This is the clean test of the
+#              exchange (embedding rows touched differently by each rank, layer_norm, softmax, gelu), with no Adam in the way.
+#   gpt_train  several Adam steps: ranks must end bit-identical, and the last-step loss of each rank must match the reference.
+
+GPT_CONFIG = dict(layers=2, dim=8, seq=6, vocab=12, ff_mult=2, lr=0.02, seed=3, init_std=0.4)
+GPT_STEPS = 5
+TOL_GPT_GRADIENTS = 1e-4      # norm-wise, per parameter; float32 against float64. Not measured on the GPU yet: tighten from a run.
+TOL_GPT_LOSS = 1e-4           # relative, last-step loss of each rank against the reference. Same remark.
+GPT_ZERO_GRADIENT = 1e-6      # a parameter whose reference gradient norm is below this fraction of the largest is not compared
+                              # (the key bias bk: its gradient is zero in theory, so a norm-wise ratio would judge float noise)
+
+
+def micro_gpt():
+    """The generator module, imported on first use (it lives next to this file)."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import make_micro_gpt_train
+    return make_micro_gpt_train
+
+
+def gpt_config(steps=GPT_STEPS):
+    return argparse.Namespace(steps=steps, **GPT_CONFIG)
+
+
+def gpt_sequences(cfg, ranks):
+    """One (tokens, targets) pair per rank, all float32 and all the same length; rank 0 gets the generator's own sequence."""
+    out = []
+    for r in range(ranks):
+        seq = np.random.default_rng(cfg.seed + 1000 + r).integers(0, cfg.vocab, cfg.seq + 1)
+        out.append((seq[:-1].astype(np.float32), seq[1:].astype(np.float32)))
+    return out
+
+
+def gpt_reference(mg, cfg, params, seqs, steps):
+    """float64: each step the gradient is the mean of the per-sequence gradients, then Adam (bias correction, eps 1e-8) as in
+    make_micro_gpt_train.train. Returns (mean gradients of the first step, per-step list of per-rank losses, final parameters)."""
+    P = {k: v.astype(np.float64).copy() for k, v in params.items()}
+    M = {k: np.zeros_like(v) for k, v in P.items()}
+    V = {k: np.zeros_like(v) for k, v in P.items()}
+    scale = 1.0 / math.sqrt(cfg.dim)
+    first, losses = None, []
+    for t in range(1, steps + 1):
+        outs = [mg.fwd_bwd(P, tok, tgt, cfg.layers, scale) for tok, tgt in seqs]
+        losses.append([o[0] for o in outs])
+        G = {k: sum(o[1][k] for o in outs) / len(outs) for k in P}
+        if first is None:
+            first = {k: g.copy() for k, g in G.items()}
+        for k in P:
+            M[k] = 0.9 * M[k] + 0.1 * G[k]
+            V[k] = 0.999 * V[k] + 0.001 * G[k] * G[k]
+            P[k] = P[k] - cfg.lr * (M[k] / (1 - 0.9 ** t)) / (np.sqrt(V[k] / (1 - 0.999 ** t)) + 1e-8)
+    return first, losses, P
+
+
+def gpt_shard_program(text, wdir, params, optimizer, saves=True):
+    """Turn the generator's program into one that every rank can run: its own weights file, tokens and targets per rank
+    ({rank} placeholders), the last-step loss saved inside the loop and, after an Adam run, the final parameters.
+    saves=False leaves out those save() statements (a benchmark should not time disk writes)."""
+    text, n = re.subn(r'load\("%s/([A-Za-z0-9_]+)\.npy"\) with grad' % re.escape(wdir),
+                      r'load("%s/\g<1>_{rank}.npy") with grad' % wdir, text)
+    if n != len(params):
+        raise ValueError(f"expected {len(params)} parameter loads in the generated program, found {n}")
+    for name in ("idx", "targets"):
+        text, n = re.subn(r"^let %s: Tensor\[f32, \((\d+),\)\] = \[.*\]$" % name,
+                          lambda m, name=name: f'let {name}: Tensor[f32, ({m.group(1)},)] = load("{wdir}/{name}_{{rank}}.npy")',
+                          text, flags=re.M)
+        if n != 1:
+            raise ValueError(f"expected one `let {name}` line in the generated program, found {n}")
+    if optimizer and saves:
+        if text.count("    backward(loss)\n") != 1:
+            raise ValueError("expected one backward(loss) in the generated program")
+        text = text.replace("    backward(loss)\n", '    backward(loss)\n    save(loss, "loss_final.npy")\n', 1)
+        text += "".join(f'save({k}, "{k}_final.npy")\n' for k in params)
+    return text
+
+
+def write_gpt_problem(root, ranks, steps=GPT_STEPS):
+    """Write data and the two programs under root/build/ddp_check. Returns (programs by name, config, parameters, sequences)."""
+    mg = micro_gpt()
+    cfg = gpt_config(steps)
+    params = mg.make_params(cfg)
+    seqs = gpt_sequences(cfg, ranks)
+    base = Path(root) / "build" / "ddp_check"
+    if base.exists():
+        shutil.rmtree(base)
+    data = base / "gpt"
+    data.mkdir(parents=True)
+    rng = np.random.default_rng(cfg.seed + 1)
+    for r in range(ranks):
+        for k, v in params.items():
+            # every rank but 0 starts from different weights on purpose: the start-up broadcast must make them rank 0's
+            w = v if r == 0 else v + (0.05 * rng.standard_normal(v.shape)).astype(np.float32)
+            np.save(data / f"{k}_{r}.npy", w)
+        np.save(data / f"idx_{r}.npy", seqs[r][0])
+        np.save(data / f"targets_{r}.npy", seqs[r][1])
+    T = cfg.seq
+    np.save(data / "mask.npy", np.where(np.arange(T)[:, None] >= np.arange(T)[None, :], 0.0, -1e9).astype(np.float32))
+
+    rel = Path("build") / "ddp_check"
+    wdir = (rel / "gpt").as_posix()
+    programs = {}
+    for name, n_steps, optimizer in (("gpt_grad", 1, False), ("gpt_train", steps, True)):
+        text = mg.build(params, seqs[0][0], seqs[0][1], gpt_config(n_steps), wdir, None, optimizer)
+        (base / f"{name}.tl").write_text(gpt_shard_program(text, wdir, params, optimizer))
+        programs[name] = rel / f"{name}.tl"
+    return programs, cfg, params, seqs
+
+
+def describe_missing(path, limit=40):
+    """What is actually on disk where a run should have written `path`: the nearest directory that exists, and a few names
+    from it (and, for a rank directory, from the program's cache directory above it)."""
+    path = Path(path)
+    here = path.parent
+    while not here.exists() and here != here.parent:
+        here = here.parent
+    names = sorted(p.name for p in here.iterdir())
+    shown = ", ".join(names[:limit]) + (f", ... ({len(names)} entries)" if len(names) > limit else "") if names else "(empty)"
+    note = "" if here == path.parent else f" (the expected directory {path.parent} does not exist; this is the nearest that does)"
+    return f"{here}{note} holds: {shown}"
+
+
+def check_gpt(root, ranks, same_gpu, backward, run=subprocess.run, base_env=None, steps=GPT_STEPS, tol=None):
+    """The micro-GPT check for one backward mode; returns a list of (label, passed, detail, informational)."""
+    root = Path(root)
+    tol_grad = tol if tol is not None else TOL_GPT_GRADIENTS
+    programs, cfg, params, seqs = write_gpt_problem(root, ranks, steps)
+    mg = micro_gpt()
+    env = dict(os.environ if base_env is None else base_env)
+    env.pop("TENSORLANG_GPU_BACKWARD", None)
+    if backward == "gpu":
+        env["TENSORLANG_GPU_BACKWARD"] = "1"
+    cache = root / "cache" / "build" / "ddp_check"
+    shutil.rmtree(cache, ignore_errors=True)
+
+    flags = ["--ddp", "--nproc", str(ranks)] + (["--ddp-same-gpu"] if same_gpu else [])
+    for name, program in programs.items():
+        # <param>_grad.npy is only written when layers are cached (compare_micro_gpt.py says the same): the gradient program
+        # needs --cache-layers; the Adam program saves what it needs with save() and does not
+        extra = ["--cache-layers"] if name == "gpt_grad" else []
+        done = run_program(root, [*flags, *extra, str(program)], env, run)
+        if done.returncode != 0:
+            return [(f"{name} run", False, f"exit code {done.returncode}\n{(done.stdout + done.stderr)[-1500:]}", False)]
+
+    def rank_dirs(name):
+        return [cache / f"{name}.tl" / f"ws{ranks}" / f"rank{r}" for r in range(ranks)]
+
+    try:
+        grads = [{k: np.load(d / f"{k}_grad.npy") for k in params} for d in rank_dirs("gpt_grad")]
+        finals = [{k: np.load(d / f"{k}_final.npy") for k in params} for d in rank_dirs("gpt_train")]
+        losses = [float(np.load(d / "loss_final.npy").reshape(-1)[0]) for d in rank_dirs("gpt_train")]
+    except FileNotFoundError as exc:
+        return [("outputs", False, f"a run exited normally but did not write {exc.filename}\n    "
+                                   f"{describe_missing(exc.filename)}\n    "
+                                   "the gradient program needs --cache-layers to leave <param>_grad.npy, and the Adam program "
+                                   "must reach its save() statements (the loss is saved inside the loop). "
+                                   "Run with --keep to inspect the tree.", False)]
+
+    first, ref_losses, ref_final = gpt_reference(mg, cfg, params, seqs, steps)
+    biggest = max(float(np.linalg.norm(g)) for g in first.values())
+    compared = [k for k in params if float(np.linalg.norm(first[k])) >= GPT_ZERO_GRADIENT * biggest]
+    skipped = [k for k in params if k not in compared]
+    skip_note = f"; not compared (gradient zero in theory): {', '.join(skipped)}" if skipped else ""
+
+    def identical(per_rank):
+        return [r for r in range(1, ranks) if any(per_rank[r][k].tobytes() != per_rank[0][k].tobytes() for k in params)]
+
+    results = []
+    drift = identical(grads)
+    results.append(("gradients identical", not drift,
+                    f"all {len(params)} gradients are bit-identical on every rank" if not drift else
+                    f"rank(s) {drift} hold different gradients from rank 0 (are the files the exchanged gradients?)", False))
+    worst, worst_k = max((rel_diff(grads[r][k], first[k]), k) for r in range(ranks) for k in compared)
+    results.append(("gradients vs float64", worst <= tol_grad,
+                    f"worst relative difference {worst:.2e} in {worst_k} (tolerance {tol_grad:.0e}), "
+                    f"{len(compared)} of {len(params)} parameters{skip_note}", False))
+
+    drift = identical(finals)
+    results.append(("ranks identical", not drift,
+                    f"all ranks ended {steps} Adam steps with identical parameters" if not drift else
+                    f"rank(s) {drift} differ from rank 0 after {steps} Adam steps", False))
+    last = ref_losses[-1]
+    gap = max(abs(losses[r] - last[r]) / max(abs(last[r]), 1e-30) for r in range(ranks))
+    results.append(("loss vs float64", gap <= TOL_GPT_LOSS,
+                    f"last-step loss of each rank, worst relative difference {gap:.2e} (tolerance {TOL_GPT_LOSS:.0e})", False))
+    far = max(rel_diff(finals[0][k], ref_final[k]) for k in compared)
+    results.append(("params vs float64", far <= TOL_VS_REFERENCE,
+                    f"final parameters of rank 0, worst relative difference {far:.2e} (tolerance {TOL_VS_REFERENCE:.0e}); "
+                    "informational, because Adam amplifies float32 noise in near-zero gradients", True))
+    moved = rel_diff(finals[0]["w_out"], params["w_out"])
+    results.append(("weights moved", moved > 1e-3, f"w_out changed by {moved:.2e} (relative) from the start", False))
+    return results
+
+
 def main(argv=None, run=subprocess.run):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--ranks", type=int, default=2, help="number of data-parallel ranks (default 2; must divide %d)" % N_ROWS)
     ap.add_argument("--same-gpu", action="store_true", help="run every rank on one GPU (development)")
     ap.add_argument("--backward", choices=("both", "gpu", "numpy"), default="both",
                     help="which backward to check (default both: NumPy, then the GPU backward)")
+    ap.add_argument("--model", choices=("mlp", "gpt"), default="mlp",
+                    help="mlp: the two-layer GELU network (default). gpt: the micro-GPT of make_micro_gpt_train.py "
+                         "(embedding, layer_norm, softmax, gelu, softmax_cross_entropy, Adam), one sequence per rank")
+    ap.add_argument("--optimizer", choices=("sgd", "adam", "both"), default="sgd",
+                    help="which optimizer to check (default sgd; adam moves every weight by about lr per step)")
+    ap.add_argument("--tol", type=float, default=None,
+                    help="override the 'ddp vs single' tolerance of the mlp check (default 1e-6 for sgd, 1e-4 for adam), "
+                         "or the gradient tolerance of the gpt check (default 1e-4)")
     ap.add_argument("--keep", action="store_true", help="keep build/ddp_check and its cache outputs")
     ap.add_argument("--root", default=str(ROOT), help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
 
     root = Path(a.root)
     modes = ["numpy", "gpu"] if a.backward == "both" else [a.backward]
+    optimizers = list(OPTIMIZERS) if a.optimizer == "both" else [a.optimizer]
     failed = False
-    for mode in modes:
-        print(f"\n== {a.ranks} rank(s), {mode} backward ==")
-        for label, ok, detail, info in check(root, a.ranks, a.same_gpu, mode, run=run):
-            status = "PASS" if ok else ("note" if info else "FAIL")
-            print(f"  {status:<5}{label:<22}{detail}")
-            failed = failed or (not ok and not info)
+    if a.model == "gpt":
+        for mode in modes:
+            print(f"\n== {a.ranks} rank(s), {mode} backward, micro-GPT with Adam ==")
+            for label, ok, detail, info in check_gpt(root, a.ranks, a.same_gpu, mode, run=run, tol=a.tol):
+                status = "PASS" if ok else ("note" if info else "FAIL")
+                print(f"  {status:<5}{label:<22}{detail}")
+                failed = failed or (not ok and not info)
+        optimizers = []
+    for optimizer in optimizers:
+        for mode in modes:
+            suffix = "" if optimizer == "sgd" else f", {optimizer}"
+            print(f"\n== {a.ranks} rank(s), {mode} backward{suffix} ==")
+            for label, ok, detail, info in check(root, a.ranks, a.same_gpu, mode, run=run,
+                                                 optimizer=optimizer, tol=a.tol):
+                status = "PASS" if ok else ("note" if info else "FAIL")
+                print(f"  {status:<5}{label:<22}{detail}")
+                failed = failed or (not ok and not info)
     if not a.keep:
         shutil.rmtree(root / "build" / "ddp_check", ignore_errors=True)
         shutil.rmtree(root / "cache" / "build" / "ddp_check", ignore_errors=True)
