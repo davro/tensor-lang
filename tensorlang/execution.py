@@ -1031,11 +1031,7 @@ class ExecutionMixin:
                             grad_tensor_name = f"{grad_name}_grad"
                             tensors[grad_tensor_name] = grad_tensor
 
-                            if grad_tensor_name in gpu_allocs:
-                                cuda.memcpy_htod(gpu_allocs[grad_tensor_name], grad_tensor)
-                            elif self._upload_all_gradients():
-                                gpu_allocs[grad_tensor_name] = cuda.mem_alloc(grad_tensor.nbytes)
-                                cuda.memcpy_htod(gpu_allocs[grad_tensor_name], grad_tensor)
+                            self._upload_gradient(grad_tensor_name, grad_tensor, gpu_allocs, cuda)
 
                             # Use actual gradient dtype, not forward tensor dtype
                             if grad_tensor.dtype == np.float16:
@@ -1397,12 +1393,22 @@ class ExecutionMixin:
         return self._dist_comm
 
     @staticmethod
-    def _upload_all_gradients():
-        # A gradient buffer that does not exist when the program is compiled cannot be an argument of any kernel: the
-        # optimizers read `<w>_grad` of tensors declared `with grad`, and those buffers are made at compile time. The
-        # gradients of derived tensors therefore stay on the host (they are still recorded in `tensors` and `env`) and
-        # are neither allocated nor uploaded on every step. TENSORLANG_GRAD_UPLOAD=all restores the old behaviour.
-        return os.environ.get("TENSORLANG_GRAD_UPLOAD") == "all"
+    def _upload_gradient(name, grad_tensor, gpu_allocs, cuda):
+        """Copy a gradient to its GPU buffer. Returns True if it was uploaded.
+
+        A gradient buffer that does not exist when the program is compiled cannot be an argument of any kernel: the
+        optimizers read `<w>_grad` of tensors declared `with grad`, and those buffers are made at compile time. The
+        gradients of derived tensors therefore stay on the host (they are still recorded in `tensors` and `env` by the
+        caller) and are neither allocated nor uploaded on every step. TENSORLANG_GRAD_UPLOAD=all restores the old
+        behaviour: allocate a buffer for every gradient and upload it."""
+        if name in gpu_allocs:
+            cuda.memcpy_htod(gpu_allocs[name], grad_tensor)
+            return True
+        if os.environ.get("TENSORLANG_GRAD_UPLOAD") == "all":
+            gpu_allocs[name] = cuda.mem_alloc(grad_tensor.nbytes)
+            cuda.memcpy_htod(gpu_allocs[name], grad_tensor)
+            return True
+        return False
 
     def _ddp_sync_gradients(self, reached, env):
         # Exchange only the gradients a program can name: `<tensor>_grad` exists for every `with grad` tensor. The
@@ -1491,11 +1497,7 @@ class ExecutionMixin:
                     self.comp_graph.gradients[grad_name] = grad_tensor
                     grad_tensor_name = f"{grad_name}_grad"
                     tensors[grad_tensor_name] = grad_tensor
-                    if grad_tensor_name in gpu_allocs:
-                        cuda.memcpy_htod(gpu_allocs[grad_tensor_name], grad_tensor)
-                    elif self._upload_all_gradients():
-                        gpu_allocs[grad_tensor_name] = cuda.mem_alloc(grad_tensor.nbytes)
-                        cuda.memcpy_htod(gpu_allocs[grad_tensor_name], grad_tensor)
+                    self._upload_gradient(grad_tensor_name, grad_tensor, gpu_allocs, cuda)
                     if grad_tensor.dtype == np.float16:
                         grad_dtype_name = "f16"
                     elif grad_tensor.dtype == np.float64:

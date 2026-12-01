@@ -247,17 +247,35 @@ class SourceWiringTests(unittest.TestCase):
         self.assertEqual(len(sites), 2, "expected exactly two backward call sites in execution.py")
         for start in sites:
             window = text[start:start + 3000]
-            self.assertIn("_ddp_sync_gradients(reached)", window)
-            self.assertLess(window.index("_ddp_sync_gradients(reached)"), window.index("comp_graph.overflow_detected"),
+            self.assertIn("_ddp_sync_gradients(reached, env)", window)
+            self.assertLess(window.index("_ddp_sync_gradients(reached, env)"), window.index("comp_graph.overflow_detected"),
                             "the sync must come before the overflow flag is read")
-            self.assertLess(window.index("reachable_tensors"), window.index("_ddp_sync_gradients(reached)"))
+            self.assertLess(window.index("reachable_tensors"), window.index("_ddp_sync_gradients(reached, env)"))
 
     def test_the_sync_is_only_for_data_parallel_runs(self):
         text = self.source("execution.py")
-        for m in re.finditer(r"self\._ddp_sync_gradients\(reached\)", text):
-            if "def _ddp_sync_gradients" in text[max(0, m.start() - 40):m.start()]:
-                continue
+        calls = list(re.finditer(r"self\._ddp_sync_gradients\(reached, env\)", text))
+        self.assertEqual(len(calls), 2, "expected the sync at exactly the two backward sites (a changed call would make "
+                                        "this test check nothing)")
+        for m in calls:
             self.assertIn("self.world_size > 1", text[max(0, m.start() - 450):m.start()])
+
+    def test_the_exchange_is_limited_to_the_parameter_set_chosen_at_the_first_exchange(self):
+        text = self.source("execution.py")
+        start = text.index("def _ddp_sync_gradients(self, reached, env):")
+        body = text[start:text.index("def _ddp_broadcast_parameters", start)]
+        self.assertIn("only=only", body)
+        self.assertIn("_ddp_parameter_grads", body)
+        self.assertIn("TENSORLANG_DDP_ALL_GRADIENTS", body)
+
+    def test_both_gradient_upload_sites_go_through_the_filter(self):
+        text = self.source("execution.py")
+        self.assertEqual(len(re.findall(r"self\._upload_gradient\(grad_tensor_name, grad_tensor, gpu_allocs, cuda\)", text)), 2)
+        allocations = [m.start() for m in re.finditer(r"mem_alloc\(grad_tensor\.nbytes\)", text)]
+        self.assertEqual(len(allocations), 1, "a gradient buffer may be allocated only inside _upload_gradient")
+        method = text.index("def _upload_gradient(")
+        self.assertGreater(allocations[0], method)
+        self.assertLess(allocations[0], method + 1500)
 
     def test_parameters_are_broadcast_after_the_library_loads_and_before_the_upload(self):
         text = self.source("compiler.py")
