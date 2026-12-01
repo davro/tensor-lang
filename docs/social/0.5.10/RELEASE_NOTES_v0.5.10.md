@@ -1,7 +1,7 @@
 # TensorLang v0.5.10
 
 Theme: **data-parallel training, checked and measured.** Data-parallel training across GPUs with one flag, a cheaper GPU backward, and the tools and
-tests that measured and checked it. 319 `.tl` tests and 172 Python tests pass on 2x GTX 1080 Ti (Pascal, sm_61); 162 of the
+tests that measured and checked it. 319 `.tl` tests and 313 Python tests pass on 2x GTX 1080 Ti (Pascal, sm_61); 303 of the
 Python tests are new.
 
 ## New
@@ -36,10 +36,12 @@ Python tests are new.
   `tools/bench_gpu_backward.py` (one GPU `matmul` backward call split into allocation, copies and kernels).
   `TENSORLANG_DIST_PROFILE=1` makes each `--ddp` worker print, when it exits, its exchange size and the pack, `all_reduce`
   and unpack time per exchange. The collector gains presets for the new modules and for `tests/python`.
-* **Tests (162 new, 172 in `tests/python`):** host backend 36 (real sockets, a real child process that crashes mid-run),
+* **Tests (303 new, 313 in `tests/python`):** host backend 36 (real sockets, a real child process that crashes mid-run),
   launcher 33 (real worker processes, signals, a worker that ignores `SIGTERM`), flags, placeholders and the type-checker
   keyword 17, the entry point and `pin_env` 17, shared kernel cache 20 (processes racing for one build, a build that dies
-  holding the lock), data-parallel training on the real autograd 13, the check tool 26. None needs a GPU.
+  holding the lock), data-parallel training on the real autograd 15, the check tool 26 and its Adam and micro-GPT modes 40,
+  the gradient exchange in `dist.py` (averaging, `only`, the profiler) 26, the executor's gradient selection and upload
+  filter 13, the measuring tools 60. None needs a GPU (the executor tests need `pycuda` to import and skip without it).
 
 ## Verified
 
