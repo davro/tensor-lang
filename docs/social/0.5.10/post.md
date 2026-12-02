@@ -1,4 +1,4 @@
-**TensorLang v0.5.10 is out: training that scales across GPUs.**
+**TensorLang v0.5.10 is out: data-parallel training across GPUs, checked and measured.**
 
 TensorLang is an open-source tensor language: you write the math, it compiles to CUDA kernels. This release adds data-parallel training:
 
@@ -18,7 +18,7 @@ The same small network was trained on the whole batch and on shards. On two GTX 
 
 **Current limits:** Verified on a small network with plain SGD. Transformer-scale checks with Adam, and measuring the cost of gradient exchange, are next. The exchange currently goes through host memory — NCCL comes after gradients stay resident on the GPU in a future release.
 
-**Test suite:** 319/319 language tests + 172 Python unit tests.
+**Test suite:** 319/319 language tests + 313 Python unit tests.
 
 Repo & full notes: https://github.com/davro/tensor-lang
 
