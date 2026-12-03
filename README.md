@@ -6,7 +6,7 @@ This project addresses pain points in Python-based ML frameworks by offering a s
 
 > **Status:** v0.5.10 released (data-parallel training across GPUs with `--ddp`, checked against float64 and measured with the gradient exchange included, a device buffer pool and a leaner `backward()` for the GPU backward, and the tools that measured them). v0.5.9 added `softmax_cross_entropy`, an Adam precision fix and the opt-in GPU backward for `matmul` and `gelu`; v0.5.8 added `embedding` and real GPT-2 small, whose logits match a float64 NumPy reference to 1.1e-4. Core suite: 319/319 `.tl` tests passing; 313 Python unit tests.
 > **Hardware validated on:** 2× NVIDIA GTX 1080 Ti (Pascal, sm_61).
-> **Current focus:** v0.5.11 — `load()` indexed by the loop counter so a loop can see a different batch each step, a data-parallel run in f16 where only one worker overflows, and unit tests and small fixes for the exchange work; then v0.5.12, training that stays on the GPU (gradients and activations resident, no round trip per op, then NCCL), which is what the data-parallel measurements point to for larger models. See [Future Work](#future-work); earlier releases are in [RELEASES.md](RELEASES.md).
+> **Current focus:** v0.5.11 — `load()` indexed by the loop counter so a loop can see a different batch each step, a data-parallel run in f16 where only one worker overflows, and a few small fixes; then v0.5.12, training that stays on the GPU (gradients and activations resident, no round trip per op, then NCCL), which is what the data-parallel measurements point to for larger models. See [Future Work](#future-work); earlier releases are in [RELEASES.md](RELEASES.md).
 
 ---
 
@@ -1025,7 +1025,6 @@ Shipped releases are recorded in [RELEASES.md](RELEASES.md). This section is for
 
 * `load()` indexed by the loop counter, so a loop sees a different batch each step (today each worker trains on one fixed batch)
 * A data-parallel run in f16 with dynamic loss scaling where only one worker overflows: the one part of the shared overflow flag not yet checked on real runs
-* Unit tests for the gradient exchange: the parameter-only selection (the set must stay the same for the whole run), the profiler, the gradient upload filter, `ddp_check --model gpt` and `ddp_bench`
 * Small fixes: `make_micro_gpt_train.py` default output out of `tests/`; absolute program paths; ordinary kernel build written atomically; faster CPU `gelu` backward
 
 ### v0.5.12 (planned): training that stays on the GPU

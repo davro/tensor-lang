@@ -1,7 +1,7 @@
 # TensorLang Multi-GPU Design Handover
 
-**Date:** 2026-10-23, revised 2026-11-24
-**Status:** Design (not yet implemented). Supersedes the 2026-10-22 draft.
+**Date:** 2026-10-23, revised 2026-11-24 and 2026-12-03
+**Status:** Steps 1 to 6 are implemented, verified on two GTX 1080 Ti and measured (sections 11 and 12); steps 7 to 9 (explicit collectives, NCCL, FSDP) are not started. Supersedes the 2026-10-22 draft.
 **Goal:** Add opt-in data-parallel training (DDP) across multiple GPUs with **zero change** to single-GPU behaviour. All 319 existing tests must keep passing untouched. Leave a clear path to explicit collectives and, much later, FSDP.
 
 **Revision notes (2026-11-24), after the v0.5.9 / v0.5.10 work.** The design stands; these facts changed or were found:
@@ -31,6 +31,7 @@ This document is self-contained. It records what the codebase actually does (ver
 **Expected payoff (confirm before investing heavily).** Backward runs on the host in NumPy, and section 18.3 of HANDOVER.md measured the machine as already close to CPU-core-bound (about 4.6-5x observed parallelism out of 8 jobs). Two ranks therefore run two host backward passes, so scaling is limited by CPU cores and per-step host/device copies, not by GPU count. Before building steps 5 onward, measure one real training workload: what fraction of an iteration is host backward plus the device-to-host and host-to-device copies? If it dominates, moving backward onto the GPU is worth more than DDP, and it is also the precondition for NCCL being useful (section 6.6). Steps 1 to 4 are cheap and low-risk either way.
 
 **Measured (2026-11-24, two GTX 1080 Ti).** Two independent processes, one pinned to each card, each running the 4-layer micro-GPT perf program (20 Adam steps, GPU backward on): `TOTAL wall` 1.99 s and 2.05 s. One process alone took 1.85 s with the same tool; the later `backward()` trimming brought a single run to about 1.75 s (measured with a different tool). So each process is 7-11% slower than the 1.85 s run (14-17% against 1.75 s), and two cards do about 1.7-1.8x the work of one in that time, before any gradient exchange. The two runs overlapped for about 85% of their length (their CUDA contexts started 0.28 s apart), so full overlap may cost a little more. At this scale the CPU is not the bottleneck. The gradient exchange adds to it: about 3.5 MB per step for this model (867K float32 parameters), an estimated 5-10% per step over the host backend, so the expectation for DDP on two cards is roughly 1.5-1.7x. That exchange cost is an estimate; step 6 should measure it.
+**Measured with the gradient exchange (2026-12-03, two GTX 1080 Ti).** Two workers do 1.69x, 1.34x and 0.99x the work of one process on the micro-GPT at 0.47, 3.47 and 13.75 MB of gradients (ceilings for two independent processes: 1.85x, 1.60x, 1.33x), so the 1.5-1.7x expectation above holds for small and medium models and not for the largest; the exchange costs about 4.2 to 4.5 ms per MB, not the 5-10% estimated. Section 12 has the table.
 
 ---
 
@@ -232,7 +233,7 @@ A literal in source (if ever added) is an assertion that must match the environm
 
 At both backward sites in `tensorlang/execution.py` (for-loop and top-level), after `comp_graph.backward(loss_name)` and before the executor reads `comp_graph.overflow_detected` and before the `memcpy_htod`:
 
-1. Collect `NAME` for `NAME in comp_graph.requires_grad` that has an entry in `comp_graph.gradients`, **sorted by name** so every rank uses the same order.
+1. Collect `NAME` for the declared parameters (the `with grad` tensors; in the code, the `requires_grad` names that have a `<name>_grad` variable at the first exchange, kept for the run) that have an entry in `comp_graph.gradients`, **sorted by name** so every rank uses the same order.
 2. Flatten to one float32 buffer and **append this rank's overflow flag as the last element** (1.0 if `comp_graph.overflow_detected`, else 0.0).
 3. Send one message per backward, receive the summed buffer, divide the gradient part by `world_size`, unpack.
 4. **Set `comp_graph.overflow_detected = (flag_sum > 0)`**, so every rank sees the same flag.
@@ -323,7 +324,7 @@ Collectives are the easy part. FSDP additionally needs per-layer parameter lifec
 
 ## 11. Implementation Status (2026-11-24)
 
-Steps 1 to 6 are written and tested on the CPU. They have not been run on the GPUs yet: the check on real cards is `python3 tools/ddp_check.py` (see below). Until that passes, treat `--ddp` training as unverified. `python3 -m unittest discover -s tests/python -v` runs 162 tests for this work (36 host backend, 33 launcher, 17 flags/placeholders/type-checker keyword, 17 entry point and `pin_env`, 20 kernel cache, 13 data-parallel training on the real autograd, 26 for the check tool); none needs a GPU.
+Steps 1 to 6 are implemented, tested on the CPU (313 Python tests in the repository, 303 of them for this work, none needing a GPU) and verified on two GTX 1080 Ti with `python3 tools/ddp_check.py` and `tools/ddp_bench.py` (section 12). Steps 7 to 9 are not started.
 
 | Step | State | Where |
 |---|---|---|
@@ -332,7 +333,7 @@ Steps 1 to 6 are written and tested on the CPU. They have not been run on the GP
 | 3. `{rank}` / `{world_size}` placeholders | Done | `tensorlang/ast_builder.py`, `tensorlang/dist.py` (`expand_placeholders`) |
 | 4. Host backend | Done: `init`, `all_reduce` (sum, mean, max, min), `broadcast`, `all_gather`, `barrier`, plus `average_gradients` | `tensorlang/dist.py` |
 | 5. Cache layout | Done: `cache_dirs()` and `build_kernel_shared()`; `compile_and_execute` uses them when `world_size > 1` and is unchanged for ordinary runs | `tensorlang/kernel_cache.py`, `tensorlang/compiler.py` |
-| 6. Gradient averaging at both backward sites, and the start-up broadcast | Written and tested on the CPU; **not yet run on a GPU**. `dist.sync_gradients(comm, graph, reached)` and `dist.broadcast_parameters(comm, tensors, names)` are called from `execution.py` (both backward sites, directly after `reachable_tensors` and before the overflow flag is read) and from `compiler.py` (after the kernel library loads, before any upload), all guarded by `world_size > 1`. A `DistError` is reported as `[COMPILER] Data-parallel error on rank N: ...` | `tensorlang/dist.py`, `tensorlang/execution.py`, `tensorlang/compiler.py` |
+| 6. Gradient averaging at both backward sites, and the start-up broadcast | Done and verified on GPUs. `dist.sync_gradients(comm, graph, reached, only=...)` and `dist.broadcast_parameters(comm, tensors, names)` are called from `execution.py` (both backward sites, directly after `reachable_tensors` and before the overflow flag is read) and from `compiler.py` (after the kernel library loads, before any upload), all guarded by `world_size > 1`. The exchange is limited to the declared parameters (`TENSORLANG_DDP_ALL_GRADIENTS=1` exchanges every gradient). A `DistError` is reported as `[COMPILER] Data-parallel error on rank N: ...` | `tensorlang/dist.py`, `tensorlang/execution.py`, `tensorlang/compiler.py` |
 | Equivalence check | `tools/ddp_check.py` generates a two-layer GELU regression problem, runs it on one process (whole batch) and on N ranks (shards, with different initial weights on every rank but 0), and compares the final weights, with the NumPy and the GPU backward | `tools/ddp_check.py` |
 
 **Where the code differs from the text above**
@@ -348,7 +349,7 @@ Steps 1 to 6 are written and tested on the CPU. They have not been run on the GP
 - **Step 5 differs from section 6.5 in three ways.** Any rank may build the kernel, not only rank 0: every rank takes the same exclusive file lock and the first one in builds while the others reuse the result. This needs no assumption about which rank is ready first. The build writes temporary names and moves the library into place before the source, so "kernel.cu matches the generated code and kernel.so exists" can only be true once the library is complete (the ordinary path writes the source first and can leave a new source next to an old library after a failed `nvcc`; it was left as it is). And a same-run guard: the launcher gives every rank one `TENSORLANG_DDP_RUN_ID`, the build records which code it was built from, and a rank that generates different code during the same run stops with "generated code must not depend on the rank" instead of silently rebuilding. The WGSL transpile output goes to the shared kernel directory.
 - **Layout:** `cache/<file>/ws{N}/` holds `kernel.cu`, `kernel.so`, `.lock` and `.built_by`; `cache/<file>/ws{N}/rank{r}/` is that rank's `cache_file_dir`, so tensors, `.grad.npy` files, layer caches and `save()` targets (resolved relative to it) never collide. Ordinary runs still use `cache/<file>/`.
 - **The launcher caps BLAS threads per worker** (`OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS` = cores // nproc, at least 1, unless already set). Measured on 8 cores, 2 ranks, `micro_gpt_perf.tl`, NumPy backward: 15.8 s and 16.0 s per rank with each rank using every core, 5.76 s with one BLAS thread each, against 4.7 s for a single process. With `TENSORLANG_GPU_BACKWARD=1` the two ranks took 1.84 s and 2.03 s, within 5 to 10% of one process alone, so both cards work concurrently. The launcher also adds `TENSORLANG_DDP_RUN_ID` (one per launch), which `pin_env()` strips like the other distributed variables.
-- **Step 6 as built.** The gradients exchanged are exactly those the executor is about to write (`requires_grad` tensors with a gradient that are not kept from an earlier pass), sorted by name, packed into one buffer with the rank's overflow flag as the last element, summed, divided by the world size and unpacked with their original shapes and dtypes. The averaged gradients replace `comp_graph.gradients` and the flag becomes "any rank overflowed", so the executor's existing logic (skip the optimizer step, halve the loss scale) runs identically everywhere. Averaging happens before the loss scale is divided out, which is correct because the scale evolves only from the shared flag. The start-up broadcast covers `requires_grad_tensors` present in the loaded tensors, and runs before uploads and before master weights are initialised. The communicator is created on first use, which is that broadcast.
+- **Step 6 as built.** The gradients exchanged are those of the declared `with grad` tensors that have a gradient and are not kept from an earlier pass, sorted by name (the set is taken at the first exchange and kept: after every backward pass the executor adds a `<name>_grad` for every tracked tensor, so deriving it afresh each time exchanged 184 tensors instead of 69 on the micro-GPT), packed into one buffer with the rank's overflow flag as the last element, summed, divided by the world size and unpacked with their original shapes and dtypes. The averaged gradients replace `comp_graph.gradients` and the flag becomes "any rank overflowed", so the executor's existing logic (skip the optimizer step, halve the loss scale) runs identically everywhere. Averaging happens before the loss scale is divided out, which is correct because the scale evolves only from the shared flag. The start-up broadcast covers `requires_grad_tensors` present in the loaded tensors, and runs before uploads and before master weights are initialised. The communicator is created on first use, which is that broadcast.
 - **What the CPU tests establish:** with the real autograd on 2 and 4 simulated ranks, gradients averaged over shards equal the whole-batch gradients (to float32 rounding) and are bit-identical on every rank; five SGD steps on shards match single-process training and keep the ranks identical; without the broadcast ranks that start apart stay apart; an overflow on one rank is seen by all. **What they cannot establish** is the wiring inside the GPU execution path; the source-reading tests only guard that the calls sit where they must.
 
 ### Verifying on the GPUs
@@ -358,4 +359,29 @@ python3 tools/ddp_check.py                  # 2 ranks, NumPy backward then GPU b
 python3 tools/ddp_check.py --ranks 4 --same-gpu   # 4 ranks on one card, for a quick second opinion
 ```
 
-Expect `PASS ranks identical`, `PASS ddp vs single` (relative difference around 1e-6 to 1e-5; the tolerance is 1e-4) and `PASS weights moved`. `vs float64 reference` is only a note. A failure of `ranks identical` means the ranks applied different updates (a missed averaging or broadcast); a failure of `ddp vs single` with identical ranks means the averaged gradient is not the whole-batch gradient (unequal shards, a loss that is not a mean, or a lost rank). Use `--keep` to inspect `build/ddp_check/` and `cache/build/ddp_check/`.
+Expect `PASS ranks identical`, `PASS ddp vs single` (observed relative differences around 5e-8, against tolerances of 1e-6 to 1e-4 set in `tools/ddp_check.py`) and `PASS weights moved`. `--optimizer adam` and `--model gpt` check Adam and a micro-GPT the same way. `vs float64 reference` is only a note. A failure of `ranks identical` means the ranks applied different updates (a missed averaging or broadcast); a failure of `ddp vs single` with identical ranks means the averaged gradient is not the whole-batch gradient (unequal shards, a loss that is not a mean, or a lost rank). Use `--keep` to inspect `build/ddp_check/` and `cache/build/ddp_check/`.
+## 12. Results (v0.5.10, 2026-12-03)
+
+Measured on two GTX 1080 Ti (a PCIe 2.0 board, both cards behind one host bridge), micro-GPT with Adam and the GPU backward. The work ratio is twice the single-process step time divided by the `--ddp` step time; the ceiling is the same ratio for two independent processes at once.
+
+| Model (layers, d, sequence) | Gradients | One process | Two independent | `--ddp` | Work ratio | Ceiling | Exchange cost |
+|---|---|---|---|---|---|---|---|
+| 2, 64, 32 | 0.47 MB | 20.9 ms | 22.6 ms | 24.7 ms | 1.69x | 1.85x | 2.1 ms |
+| 4, 128, 64 | 3.47 MB | 61.4 ms | 76.8 ms | 91.4 ms | 1.34x | 1.60x | 14.6 ms |
+| 4, 256, 64 | 13.75 MB | 111.0 ms | 166.4 ms | 225.1 ms | 0.99x | 1.33x | 58.7 ms |
+
+With the NumPy backward at 4, 128, 64: 117.4, 127.9 and 149.2 ms, 1.57x against a ceiling of 1.84x.
+
+**Verification.** Every rank ended bit-identical in every run (2 ranks on 2 GPUs, 4 on one GPU, NumPy and GPU backward). The two-layer network, sharded, differed from one process by 3.6e-08 to 7.1e-08 (SGD and Adam); the micro-GPT's gradients differed from a float64 reference by 8.1e-07 (2 ranks) and 1.3e-06 (4 ranks). Not covered: realistic model sizes, an f16 run where only one worker overflows, more than 2 GPUs.
+
+**What the measurements changed.**
+
+- The exchange sends the declared parameters' gradients only. Deriving the set afresh from the executor's bookkeeping exchanged every tensor computed from a parameter (184 tensors, 8.15 MB against 69 and 3.47 MB); the set is now taken at the first exchange and kept.
+- Gradients of derived tensors are not uploaded to the GPU on every step (no kernel reads them), in any run.
+- The host backend costs about 4.2 to 4.5 ms per MB of gradient on this machine. At d256 two GPUs are no faster than one: two independent processes reach only 1.33x, because both copy about 76 MB per step through ordinary host memory, and the exchange adds about 59 ms to a 111 ms step.
+- NCCL (section 6.6) would not help here before gradients stay on the device: with both cards behind one host bridge it would stage through host memory too. Stage 2 comes first.
+
+**Open questions (section 10), answered.** (1) The start-up broadcast of `with grad` tensors is in. (2) `all_gather` is not built; step 7 is open. (3) Per-rank `save()` uses `{rank}` in the path, and an unplaceholdered path lands in the rank's own directory `cache/<file>/ws{N}/rank{r}/`. (4) The wait timeout is 120 s, set with `TENSORLANG_DIST_TIMEOUT`. (5) Unchanged.
+
+**Tools.** `tools/ddp_check.py` (`--optimizer adam`, `--model gpt`), `tools/ddp_bench.py`, `tools/bench_dist.py`, `tools/count_copies.py`, `tools/pcie_bandwidth.py`, and `TENSORLANG_DIST_PROFILE=1`; see `docs/data_parallel.md`.
+
