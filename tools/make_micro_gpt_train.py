@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
 """Generate a TRAINING program for a small pre-LN GPT, plus a float64 NumPy reference with a hand-written backward.
 
-  python3 tools/make_micro_gpt_train.py                        # check, then write the probe (small, exact-checked)
-  python3 tools/make_micro_gpt_train.py --check                # gradient check + sensitivity check only
+  python3 tools/make_micro_gpt_train.py                        # check, then write build/micro_gpt_train.tl + build/micro_gpt_train/
+  python3 tools/make_micro_gpt_train.py --check                # gradient check + sensitivity check only (writes nothing)
+  python3 tools/make_micro_gpt_train.py --update-probe         # deliberately regenerate the COMMITTED probe and its fixtures:
+                                                               #   tests/probe_micro_gpt_train.tl + tests/fixtures/micro_gpt/
   python3 tools/make_micro_gpt_train.py --perf --dim 128 --seq 64 --layers 4 --vocab 256 --steps 20 \
         --out-tl build/micro_gpt_perf.tl --weights build/micro_gpt_perf     # bigger workload for profile_train_step.py
+
+Output goes to build/ (ignored by git) unless --out-tl / --weights say otherwise: until v0.5.11 the defaults were the
+committed probe itself, so any run without those flags overwrote a test (a gradient-check run once did). Only
+--update-probe writes into tests/ by itself.
 
 The model (one head, GPT-2 style, no dropout):
   x = wte[tokens] + wpe
@@ -25,6 +31,9 @@ import argparse, json, math, os, sys
 import numpy as np
 
 erf = np.vectorize(math.erf)
+
+PROBE_TL, PROBE_WEIGHTS = "tests/probe_micro_gpt_train.tl", "tests/fixtures/micro_gpt"      # the committed probe and its fixtures
+SCRATCH_TL, SCRATCH_WEIGHTS = "build/micro_gpt_train.tl", "build/micro_gpt_train"            # where an ordinary run writes
 
 def make_params(a):
     rng = np.random.default_rng(a.seed)
@@ -211,7 +220,7 @@ def build(P, tok, tgt, a, wdir, expected, optimizer=True):
     L.append("}\n")
     return "\n".join(L)
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--layers", type=int, default=2); ap.add_argument("--dim", type=int, default=8)
     ap.add_argument("--seq", type=int, default=6); ap.add_argument("--vocab", type=int, default=12)
@@ -224,9 +233,14 @@ def main():
                     help="also compare the final w_out; fragile, see the module docstring")
     ap.add_argument("--check", action="store_true"); ap.add_argument("--perf", action="store_true",
                     help="no reference run and no expected values: a bigger workload for the profiler")
-    ap.add_argument("--out-tl", default="tests/probe_micro_gpt_train.tl")
-    ap.add_argument("--weights", default="tests/fixtures/micro_gpt")
-    a = ap.parse_args()
+    ap.add_argument("--update-probe", action="store_true",
+                    help=f"write the committed probe ({PROBE_TL} and {PROBE_WEIGHTS}/) instead of build/; "
+                         "an explicit --out-tl or --weights still wins")
+    ap.add_argument("--out-tl", default=None, help=f"the program to write (default {SCRATCH_TL})")
+    ap.add_argument("--weights", default=None, help=f"the directory for the weights (default {SCRATCH_WEIGHTS}/)")
+    a = ap.parse_args(argv)
+    if a.out_tl is None: a.out_tl = PROBE_TL if a.update_probe else SCRATCH_TL
+    if a.weights is None: a.weights = PROBE_WEIGHTS if a.update_probe else SCRATCH_WEIGHTS
     P = make_params(a); tok, tgt = make_data(a)
     if a.no_optimizer: a.perf = True      # no reference run: the comparison is gradient-level
     expected = None
@@ -249,10 +263,11 @@ def main():
     T = a.seq
     np.save(os.path.join(a.weights, "mask.npy"),
             np.where(np.arange(T)[:, None] >= np.arange(T)[None, :], 0.0, -1e9).astype(np.float32))
-    json.dump({k: v for k, v in vars(a).items() if k not in ("check", "perf", "expect_params", "no_optimizer")},
-              open(os.path.join(a.weights, "config.json"), "w"))
+    with open(os.path.join(a.weights, "config.json"), "w") as f:
+        json.dump({k: v for k, v in vars(a).items() if k not in ("check", "perf", "expect_params", "no_optimizer", "update_probe")}, f)
     os.makedirs(os.path.dirname(a.out_tl) or ".", exist_ok=True)
-    open(a.out_tl, "w").write(build(P, tok, tgt, a, a.weights.replace(os.sep, "/"), expected, not a.no_optimizer))
+    with open(a.out_tl, "w") as f:
+        f.write(build(P, tok, tgt, a, a.weights.replace(os.sep, "/"), expected, not a.no_optimizer))
     n = sum(v.size for v in P.values()); print(f"wrote {a.out_tl} and {len(P) + 1} weight files ({n:,} parameters) in {a.weights}/")
 
 if __name__ == "__main__":

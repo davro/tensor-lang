@@ -14,7 +14,7 @@ import pycuda.driver as cuda
 from ctypes import c_float, c_int, c_void_p
 from pathlib import Path
 
-from tensorlang import dist
+from tensorlang import dist, loop_vars
 from tensorlang.tensor_lang import TensorLang
 from tensorlang.constants import dtype_numpy, OPTIMIZER_NAMES
 
@@ -837,7 +837,20 @@ class ExecutionMixin:
             np_dtype = self._np_dtype(env, name)
             tensors[name] = np.array(expr["data"], dtype=np_dtype).reshape(shape)
         elif expr.get("type") == "load":
-            loaded_data, metadata = self._load_data_file(expr["file_path"], expr.get("array_name"))
+            # A path that names a loop variable ({step}) is resolved for the current iteration.
+            indexed_by = expr.get("loop_vars", [])
+            current = getattr(self, "_loop_bindings", {})
+            bound = {n: current[n] for n in indexed_by if n in current}
+            path = loop_vars.expand(expr["file_path"], bound)
+            try:
+                loaded_data, metadata = self._load_data_file(path, expr.get("array_name"))
+            except FileNotFoundError:
+                if not bound:
+                    raise
+                where = ", ".join(f"{n} = {v}" for n, v in bound.items())
+                raise ValueError(
+                    f"[E-LOAD-LOOP] `let {name} = load(\"{expr['file_path']}\")` needs '{path}' ({where}), "
+                    f"which does not exist. A loop that runs N iterations reads N files") from None
             target_dtype = self._np_dtype(env, name)
             tensors[name] = loaded_data.astype(target_dtype, copy=False)
         else:
@@ -846,6 +859,12 @@ class ExecutionMixin:
         # the top-level shape check done in compiler.py).
         declared = tuple(int(d) for d in env[name]["shape"])
         if tuple(tensors[name].shape) != declared:
+            if expr.get("type") == "load" and bound:
+                where = ", ".join(f"{n} = {v}" for n, v in bound.items())
+                raise ValueError(
+                    f"[E-LOAD-LOOP] '{path}' ({where}) has shape {tuple(tensors[name].shape)}, but '{name}' is "
+                    f"{declared}: every file a loop reads must have the same shape"
+                )
             raise ValueError(
                 f"[COMPILER] Shape mismatch for '{name}': data has shape "
                 f"{tuple(tensors[name].shape)}, declared {declared}"
@@ -913,6 +932,24 @@ class ExecutionMixin:
 
     def _execute_for_loop(self, for_node, kernels, ast_to_kernel_map,
                           lib, gpu_allocs, env, tensors, cache_file_dir, cuda):
+        """Run a for loop with its loop variable bound, so a `load("batch_{step}.npy")` in the body reads the file of the
+        current iteration (tensorlang/loop_vars.py). The binding is put back as it was when the loop ends, however it
+        ends, so an inner loop may reuse an outer loop's name and a name is unbound after its loop."""
+        bindings = self.__dict__.setdefault("_loop_bindings", {})
+        var = for_node.get("loop_var")
+        had, previous = var in bindings, bindings.get(var)
+        try:
+            self._run_for_iterations(for_node, kernels, ast_to_kernel_map,
+                                     lib, gpu_allocs, env, tensors, cache_file_dir, cuda)
+        finally:
+            if var:
+                if had:
+                    bindings[var] = previous
+                else:
+                    bindings.pop(var, None)
+
+    def _run_for_iterations(self, for_node, kernels, ast_to_kernel_map,
+                            lib, gpu_allocs, env, tensors, cache_file_dir, cuda):
         iterations = for_node["iterations"]
         body = for_node["body"]
 
@@ -936,7 +973,10 @@ class ExecutionMixin:
                         f"backward={'yes' if backward_node else 'no'}"
             )
 
+        loop_var = for_node.get("loop_var")
         for i in range(iterations):
+            if loop_var:
+                self._loop_bindings[loop_var] = i
             if self.debug_mode:
                 self.tensorlang.print(message=f"[COMPILER] for loop: iteration {i + 1}/{iterations}")
 

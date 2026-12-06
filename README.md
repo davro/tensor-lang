@@ -4,9 +4,9 @@ TensorLang is an open-source, native machine-learning language designed to compi
 
 This project addresses pain points in Python-based ML frameworks by offering a streamlined, hardware-aware alternative for high-performance tensor computations. The compiler is implemented in Python, but the hot path — tensor operations — runs as compiled CUDA kernels.
 
-> **Status:** v0.5.10 released (data-parallel training across GPUs with `--ddp`, checked against float64 and measured with the gradient exchange included, a device buffer pool and a leaner `backward()` for the GPU backward, and the tools that measured them). v0.5.9 added `softmax_cross_entropy`, an Adam precision fix and the opt-in GPU backward for `matmul` and `gelu`; v0.5.8 added `embedding` and real GPT-2 small, whose logits match a float64 NumPy reference to 1.1e-4. Core suite: 319/319 `.tl` tests passing; 313 Python unit tests.
+> **Status:** v0.5.11 released (`load()` indexed by the loop variable, so each step of each worker can read its own batch; a check that the shared overflow flag works in an f16 data-parallel run where only one worker overflows; a vectorised CPU `gelu` backward; absolute program paths; atomic kernel builds). v0.5.10 added data-parallel training across GPUs with `--ddp`, checked against float64 and measured with the gradient exchange included, a device buffer pool and a leaner `backward()` for the GPU backward, and the tools that measured them; v0.5.9 added `softmax_cross_entropy`, an Adam precision fix and the opt-in GPU backward for `matmul` and `gelu`; v0.5.8 added `embedding` and real GPT-2 small, whose logits match a float64 NumPy reference to 1.1e-4. Core suite: 326/326 `.tl` tests passing; 435 Python unit tests.
 > **Hardware validated on:** 2× NVIDIA GTX 1080 Ti (Pascal, sm_61).
-> **Current focus:** v0.5.11 — `load()` indexed by the loop counter so a loop can see a different batch each step, a data-parallel run in f16 where only one worker overflows, and a few small fixes; then v0.5.12, training that stays on the GPU (gradients and activations resident, no round trip per op, then NCCL), which is what the data-parallel measurements point to for larger models. See [Future Work](#future-work); earlier releases are in [RELEASES.md](RELEASES.md).
+> **Current focus:** v0.5.12 — training that stays on the GPU (gradients and activations resident, no round trip per op, then NCCL), which is what the data-parallel measurements point to for larger models. See [Future Work](#future-work); earlier releases are in [RELEASES.md](RELEASES.md).
 
 ---
 
@@ -131,7 +131,7 @@ TensorLang is usable for small-to-medium static-shape ML programs, but several f
 * **`instance_norm`** N-D uses simplified spatial-dim flattening.
 * **Growing a tensor in a loop:** a rebind whose new value has a different shape (for example `tokens = concat(tokens, new)`) is skipped with a diagnostic at run time. The type checker does not check rebinds, so the program type-checks. Autoregressive generation therefore runs on the host: Python drives the loop and the `.tl` program computes one forward pass. Test: `probe_growing_concat_loop`.
 * **`embedding` indices are floats:** there is no integer dtype, so the indices are `f32` (exact below 2^24) and `f16` indices are a compile error, `[E-EMBEDDING-DTYPE]`. Ids are checked on the host before each launch (`[E-EMBEDDING-INDEX]`).
-* **`load()` reads one array per file:** `.npy` is one array; for `.npz` it takes the array named `data`, else the first. The filename must be a string literal, so a model with many layers is generated and unrolled rather than looped over a path.
+* **`load()` reads one array per file:** `.npy` is one array; for `.npz` it takes the array named `data`, else the first. The filename must be a string literal (a loop variable can appear in it as `{step}`, but only a loop variable), so a model with many layers is generated and unrolled rather than looped over a path.
 * **GPT-2 generation is a demonstration:** the loop runs on the host, one run of `tensorlang.py` per token, with no KV cache. Every step recomputes the whole sequence and reloads the weights (about 2.9 s per token on a GTX 1080 Ti once compiled; compiling a new sequence length costs about 16–18 s).
 * **`fill` takes one scalar:** `fill(value, shape)` gives a constant tensor. For varied values use tensor literals (1-D or 2-D) or `load()`. `fill` is not accepted as an operand inside another call (`add(fill(...), x)` is a syntax error); bind it with its own `let`.
 * **Redefining a name:** defining the same name twice with `let` passes type checking. The compiler then uses the shape from the *last* definition, so a redefinition with a different shape fails at compile time (for example `matmul inner dimension mismatch`), and a redefinition with the same shape is not a supported pattern. Use distinct names; mutation is what rebinds are for. A diagnostic for this is proposed (see [Future Work](#future-work)).
@@ -141,9 +141,8 @@ TensorLang is usable for small-to-medium static-shape ML programs, but several f
 * **NumPy interop is CPU-side only** — GPU-side zero-copy requires CUDA unified memory (deferred).
 * **Autograd N-D limitations** — `instance_norm` gradients are simplified. `batch_norm` gradients are exact for its forward (given statistics): `dx`, `dgamma` and `dbeta`; nothing flows to the running statistics.
 * **Dynamic loss scaling** — overflow detection works but scale growth interval defaults to 2000 steps; may need tuning for short training runs.
-* **Data-parallel training (`--ddp`)** is one machine, host memory over TCP (no NCCL), POSIX only. Shards must be the same size and the loss a mean, or the averaged gradient is not the whole-batch gradient. Only the gradients of `with grad` tensors are averaged; the gradients of tensors computed from them stay as each worker computed them (they appear only in `.grad.npy` files under `--cache-layers`; `TENSORLANG_DDP_ALL_GRADIENTS=1` averages every gradient again). Checked against float64 on a two-layer GELU network (SGD and Adam) and on a 2-layer micro-GPT with Adam (`embedding`, `layer_norm`, `softmax`, `gelu`, `softmax_cross_entropy`; one sequence per worker), with 2 workers on 2 GPUs and 4 on one GPU, NumPy and GPU backward: workers end bit-identical and the exchanged gradients match the float64 mean gradient to about 1e-6. Not yet checked: realistic model sizes, an f16 run where only one worker overflows, or more than 2 GPUs. The speed-up is 1.69x, 1.34x and 0.99x for the three sizes measured, and there are no explicit collectives in the language yet. See [docs/data_parallel.md](docs/data_parallel.md).
-* **The CPU `gelu` backward is slow:** the NumPy path calls `math.erf` per element (about 13 ms for 32K elements, 34 times the GPU path). It matters for runs without `TENSORLANG_GPU_BACKWARD=1` and for operands the GPU backward does not take.
-* **Absolute program paths:** the compiler builds its cache directory as `cache/<path>`, so a program given by an absolute path fails with `File exists`; use a path relative to the repository.
+* **Only built-in optimizers are skipped on an overflow.** When a step overflows, `sgd`, `adam` and the other built-in optimizers are skipped and the loss scale is halved, but the new gradients are not written. A hand-written update such as `w = minus(w, mult(lr, w_grad))` is an ordinary statement, so it still runs, on the `w_grad` of the previous iteration: one extra step with a stale gradient (the first run of the f16 data-parallel check showed this as a 1.6e-2 error in the final weights; with and without `--ddp`). With a dynamic loss scale, update with a built-in optimizer. What a hand-written update does if the very first iteration overflows has not been checked
+* **Data-parallel training (`--ddp`)** is one machine, host memory over TCP (no NCCL), POSIX only. Shards must be the same size and the loss a mean, or the averaged gradient is not the whole-batch gradient. Only the gradients of `with grad` tensors are averaged; the gradients of tensors computed from them stay as each worker computed them (they appear only in `.grad.npy` files under `--cache-layers`; `TENSORLANG_DDP_ALL_GRADIENTS=1` averages every gradient again). Checked against float64 on a two-layer GELU network (SGD and Adam) and on a 2-layer micro-GPT with Adam (`embedding`, `layer_norm`, `softmax`, `gelu`, `softmax_cross_entropy`; one sequence per worker), with 2 workers on 2 GPUs and 4 on one GPU, NumPy and GPU backward: workers end bit-identical and the exchanged gradients match the float64 mean gradient to about 1e-6. Not yet checked: realistic model sizes or more than 2 GPUs. An f16 run where only one worker overflows is checked by `tools/ddp_check.py --model f16-overflow`: on two GTX 1080 Ti every worker, including the one that did not overflow, saw the overflow and halved the loss scale together, 64 to 32, and the workers ended bit-identical. The speed-up is 1.69x, 1.34x and 0.99x for the three sizes measured, and there are no explicit collectives in the language yet. See [docs/data_parallel.md](docs/data_parallel.md).
 
 ---
 
@@ -656,7 +655,7 @@ Both compile to the same CUDA kernels. Inline expressions are flattened into syn
 
 * **Nested loops** — arbitrary depth, independent counters per level
 * **`save()` inside loops** — fires per iteration, captures current storage, overwrites the file each time
-* **`load()` inside loops** — data is loaded and uploaded to the GPU each iteration; the loaded shape is checked against the declared shape
+* **`load()` inside loops** — data is loaded and uploaded to the GPU each iteration; the loaded shape is checked against the declared shape. A path may name the loop variable (`load("batch_{step}.npy")`), so each iteration reads its own file
 * **Alias resolution** — `let y = x` inside a loop re-resolves after rebinds, so `y` tracks the rebound variable
 * **Shape-stability guard** — rebinds with mismatched shapes are skipped with a diagnostic
 * **Kernel symbols** generated inside loop bodies are scoped with a `loopN_` prefix, so the same tensor name can be reused across loop iterations, multiple loops, and top-level code without CUDA symbol collisions
@@ -751,7 +750,7 @@ python3 tensorlang.py --ddp --nproc 2 train.tl                    # one worker p
 python3 tensorlang.py --ddp --nproc 4 --ddp-same-gpu train.tl     # several workers on one GPU (development)
 ```
 
-`--ddp` starts N copies of the same command, each pinned to its own GPU with `RANK` and `WORLD_SIZE` set. Each worker trains on its own shard of the data. After every `backward()` the workers average the gradients of their `with grad` tensors and agree on the overflow flag, so all of them take the same optimizer step; at start-up they all take rank 0's parameters. The program chooses the shard: `{rank}` and `{world_size}` in `load()` and `save()` paths are replaced for each worker (by `0` and `1` in an ordinary run).
+`--ddp` starts N copies of the same command, each pinned to its own GPU with `RANK` and `WORLD_SIZE` set. Each worker trains on its own shard of the data. After every `backward()` the workers average the gradients of their `with grad` tensors and agree on the overflow flag, so all of them take the same optimizer step; at start-up they all take rank 0's parameters. The program chooses the shard: `{rank}` and `{world_size}` in `load()` and `save()` paths are replaced for each worker (by `0` and `1` in an ordinary run). To give each worker a different batch at every step, add the loop variable: `load("data/rank{rank}/batch_{step}.npy")` (see [Load](#load)).
 
 ```text
 let x: Tensor[f32, (32, 8)] = load("data/x_{rank}.npy")
@@ -762,7 +761,7 @@ save(w, "w_final.npy")      # lands in cache/<program>/ws2/rank0/ and .../rank1/
 
 The averaged gradient equals the whole-batch gradient when the shards are the same size and the loss is a mean (`mse_loss`, `softmax_cross_entropy`, `mean`). Only the gradients of the `with grad` tensors are exchanged; the gradients of tensors computed from them stay as each worker computed them (they appear only in `.grad.npy` files under `--cache-layers`, and `TENSORLANG_DDP_ALL_GRADIENTS=1` averages every gradient again). Gradients are exchanged through host memory over TCP on one machine; there is no NCCL yet.
 
-`tools/ddp_check.py` compares data-parallel training with a float64 reference: a two-layer GELU network with SGD or Adam (`--optimizer`), and a 2-layer micro-GPT with Adam (`--model gpt`: `embedding`, `layer_norm`, `softmax`, `gelu`, `softmax_cross_entropy`, one sequence per worker). With 2 workers on 2 GPUs and 4 on one GPU, with the NumPy and the GPU backward, the workers end bit-identical and the exchanged gradients match the float64 mean gradient to about 1e-6 (two GTX 1080 Ti). Not yet checked: realistic model sizes, an f16 run where only one worker overflows, or more than 2 GPUs.
+`tools/ddp_check.py` compares data-parallel training with a float64 reference: a two-layer GELU network with SGD or Adam (`--optimizer`), and a 2-layer micro-GPT with Adam (`--model gpt`: `embedding`, `layer_norm`, `softmax`, `gelu`, `softmax_cross_entropy`, one sequence per worker). With 2 workers on 2 GPUs and 4 on one GPU, with the NumPy and the GPU backward, the workers end bit-identical and the exchanged gradients match the float64 mean gradient to about 1e-6 (two GTX 1080 Ti). Not yet checked: realistic model sizes or more than 2 GPUs. An f16 run where only one worker overflows is checked by `tools/ddp_check.py --model f16-overflow`: on two GTX 1080 Ti every worker, including the one that did not overflow, saw the overflow and halved the loss scale together, 64 to 32, and the workers ended bit-identical.
 
 Speed, with the gradient exchange included (micro-GPT with Adam, GPU backward, two GTX 1080 Ti). The work ratio is twice the single-process step time divided by the `--ddp` step time; the ceiling is the same ratio for two independent processes running at once.
 
@@ -795,6 +794,22 @@ Supported formats:
 If no type annotation is provided, shape and dtype are inferred from the file: a float16 file loads as `f16`; every other numeric dtype, including NumPy's default float64, loads as `f32` (converted on load, with a note under `--debug-info`).
 
 `load()` works at top level and inside `for` loop bodies. Paths are relative to the working directory the compiler is run from. `{rank}` and `{world_size}` in the path are replaced by the worker's values (see [Data-Parallel Training](#data-parallel-training)).
+
+Inside a `for` loop, the loop variable's name in braces is replaced by its current value, so each iteration can read its own file:
+
+```text
+for step in range(100) {
+    let x: Tensor[f32, (32, 8)] = load("data/rank{rank}/batch_{step}.npy")
+    ...
+}
+```
+
+This reads `batch_0.npy` on the first iteration, `batch_1.npy` on the second, and so on. Nested loops can use both variables (`load("d/{step}_{k}.npy")`). Things to know:
+
+* `{rank}` and `{world_size}` are filled in once, when the program is parsed, and always mean the worker, so a loop variable named `rank` or `world_size` cannot be used this way
+* The variable is available only in loads inside its own loop's body; using it anywhere else is `[E-LOOP-VAR]`. A `{name}` that no loop declares stays in the path as written
+* Declare the shape. Every file the loop reads must have it; a file of another shape stops the run with `[E-LOAD-LOOP]`, naming the file and the iteration. Without a declaration the type checker reads the file of iteration 0 to infer the shape (`--debug-info` notes it), and the files of later iterations are checked as they are loaded
+* A missing file is also `[E-LOAD-LOOP]`: a loop of N iterations needs N files. There is no wrap-around
 
 ### Save
 
@@ -854,10 +869,13 @@ TensorLang stores compilation artifacts under:
 cache/<input-file>/
 ```
 
+`<input-file>` is the program's path relative to the directory you run from, so `tests/p.tl` and `/repo/tests/p.tl` share `cache/tests/p.tl/`. A program outside that directory (an absolute path elsewhere, or one that goes up through `..`) is kept under `cache/__external__/` with its full path, so two programs of the same name in different places do not meet.
+
 Contents include:
 
 * `kernel.cu` — generated CUDA source
-* `kernel.so` — compiled shared library
+* `kernel.so` — compiled shared library. Both are built under temporary names and moved into place, the library first, so `kernel.cu` always describes the `kernel.so` next to it, even after a failed or interrupted `nvcc`
+* `kernel.failed.cu` — the source of the last build that failed, kept so you can read it; the next successful build removes it
 * `tensor_name.npy` — computed tensor results
 * `tensor_name.grad.npy` — gradients, when `--cache-layers` is used
 * `tensor_name_grad.npy` — synthesised gradient variables, when `--cache-layers` is used
@@ -891,6 +909,8 @@ Errors carry a stable code. Type-checker errors print as `[TYPE CHECKER] error: 
 | `[E-EMBEDDING-SHAPE]` | An `embedding` weight that is not 2-D, indices with no dimensions, or the wrong number of arguments |
 | `[E-EMBEDDING-DTYPE]` | `embedding` indices that are not `f32` |
 | `[E-EMBEDDING-INDEX]` | An `embedding` index that is not an integer in `[0, vocab)`. A run-time error, printed as `[RUNTIME] error: ...` |
+| `[E-LOOP-VAR]` | A `for` loop's variable used as a `{name}` in a `load()` path outside that loop's body |
+| `[E-LOAD-LOOP]` | A `load()` inside a loop whose path names the loop variable, and the file of some iteration is missing or has a shape other than the declared one. A run-time error, printed as `[COMPILER] error: ...` with the path and the iteration |
 | `[E-SYNTAX]` | Any other syntax error, including chained comparisons (`a > b > c`); reported with the source line and a caret where there is one |
 
 Messages name the expression involved and avoid compiler internals. A nested call such as `add(x, mult(x, nope))` is reported as ``the nested expression `mult(x, nope)` ``, not as a `__tmp_N` temporary, and a near-miss name gets a suggestion:
@@ -1021,12 +1041,6 @@ Layout, the `app.toml` format, requirements and app tests are in [docs/apps.md](
 
 Shipped releases are recorded in [RELEASES.md](RELEASES.md). This section is for work that has not shipped.
 
-### v0.5.11 (planned): wider checks and the small gaps
-
-* `load()` indexed by the loop counter, so a loop sees a different batch each step (today each worker trains on one fixed batch)
-* A data-parallel run in f16 with dynamic loss scaling where only one worker overflows: the one part of the shared overflow flag not yet checked on real runs
-* Small fixes: `make_micro_gpt_train.py` default output out of `tests/`; absolute program paths; ordinary kernel build written atomically; faster CPU `gelu` backward
-
 ### v0.5.12 (planned): training that stays on the GPU
 
 * Stage 2 of the GPU backward (gradients and activations resident on the device), then NCCL for data-parallel runs. The measurements say why: two independent processes reach only 1.33x at d256 because every op round-trips through host memory (76 MB per step), and the gradient exchange costs about 4.3 ms per MB on top
@@ -1034,6 +1048,7 @@ Shipped releases are recorded in [RELEASES.md](RELEASES.md). This section is for
 
 ### Not yet scheduled
 
+* Dynamic loss scaling and hand-written updates: an overflow skips only the built-in optimizers, so `w = minus(w, mult(lr, w_grad))` runs on the previous gradient (see Known Limitations). Writing zero gradients on an overflow would make a plain SGD-style update a no-op, and would cover an overflow on the very first iteration; a hand-written rule with state, such as momentum, would still advance
 * Multi-head training generator (fused QKV, slicing) for fine-tuning GPT-2 small
 * Elementwise `sqrt`, `rsqrt`, `exp`, `log`, with gradients (RMSNorm, LLaMA-style models)
 * In-language generation; `where(cond, a, b)`; `fill` as an operand inside another call

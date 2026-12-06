@@ -9,6 +9,7 @@ import copy
 import difflib
 import numpy as np
 
+from tensorlang import loop_vars
 from tensorlang.tensor_lang import TensorLang
 from tensorlang.constants import OPTIMIZER_NAMES, promote_dtype
 
@@ -241,7 +242,7 @@ def _validate_optimizer_call(node_or_expr, env):
 
     return True
 
-def type_checker(ast, env, DEBUG_INFO=False, DEBUG_MODE=False, world_size=1):
+def type_checker(ast, env, DEBUG_INFO=False, DEBUG_MODE=False, world_size=1, _nested=False):
     # world_size is the number of data-parallel ranks (1 for an ordinary run). Nothing reads it yet; it is threaded
     # through the recursion now so shape rules that depend on it (all_gather) can be added without touching the calls.
     def _count_backward(nodes):
@@ -259,6 +260,15 @@ def type_checker(ast, env, DEBUG_INFO=False, DEBUG_MODE=False, world_size=1):
                     count += _count_backward(n.get("else", []))
         return count
 
+    # Loop-variable placeholders in load() paths ({step} in `for step in range(n)`), once for the whole program:
+    # the recursion below sees loop bodies without their enclosing loops, so scope is checked here.
+    if not _nested:
+        loop_var_errors = loop_vars.annotate(ast)
+        if loop_var_errors:
+            for message in loop_var_errors:
+                tensorlang.print(message=f"[TYPE CHECKER] error: [E-LOOP-VAR] {message}")
+            return False, env
+
     # ================================================================
     # PASS 1: Type check all statements
     # ================================================================
@@ -267,7 +277,7 @@ def type_checker(ast, env, DEBUG_INFO=False, DEBUG_MODE=False, world_size=1):
             for synth in list(node.get("_condition_synthetics", [])) + [
                 s for e in node.get("elifs", []) for s in e.get("_condition_synthetics", [])
             ]:
-                success, env = type_checker([synth], env, DEBUG_INFO, DEBUG_MODE, world_size=world_size)
+                success, env = type_checker([synth], env, DEBUG_INFO, DEBUG_MODE, world_size=world_size, _nested=True)
                 if not success:
                     return False, env
 
@@ -388,7 +398,7 @@ def type_checker(ast, env, DEBUG_INFO=False, DEBUG_MODE=False, world_size=1):
             branch_envs = []
             for branch in branch_specs:
                 branch_env = copy.deepcopy(env)
-                success, branch_env = type_checker(branch, branch_env, DEBUG_INFO, DEBUG_MODE, world_size=world_size)
+                success, branch_env = type_checker(branch, branch_env, DEBUG_INFO, DEBUG_MODE, world_size=world_size, _nested=True)
                 if not success:
                     return False, env
                 branch_envs.append(branch_env)
@@ -428,7 +438,7 @@ def type_checker(ast, env, DEBUG_INFO=False, DEBUG_MODE=False, world_size=1):
             continue
 
         if node.get("type") == "for":
-            success, env = type_checker(node["body"], env, DEBUG_INFO, DEBUG_MODE, world_size=world_size)
+            success, env = type_checker(node["body"], env, DEBUG_INFO, DEBUG_MODE, world_size=world_size, _nested=True)
             if not success:
                 return False, env
             continue
@@ -568,6 +578,11 @@ def type_checker(ast, env, DEBUG_INFO=False, DEBUG_MODE=False, world_size=1):
 
             if expr["type"] == "load":
                 file_path = expr["file_path"]
+                indexed_by = expr.get("loop_vars", [])
+                if indexed_by:
+                    # The path changes with the loop variable; the shape is read from iteration 0's file, and every
+                    # later iteration is checked against it when it loads (execution.py).
+                    file_path = loop_vars.expand(file_path, {n: 0 for n in indexed_by})
 
                 if ty:
                     env[name] = {"dtype": ty["dtype"], "shape": ty["shape"]}
@@ -638,6 +653,9 @@ def type_checker(ast, env, DEBUG_INFO=False, DEBUG_MODE=False, world_size=1):
                         return False, env
 
                     env[name] = {"dtype": inferred_dtype, "shape": inferred_shape}
+                    if indexed_by and DEBUG_INFO:
+                        print(f"[INFO] {name}: shape {inferred_shape} taken from iteration 0 ({file_path}); "
+                              f"declare it (let {name}: Tensor[f32, {inferred_shape}] = ...) to check it here")
                     if DEBUG_MODE:
                         tensorlang.print(message=f"[TYPE CHECKER] {name}: inferred shape {inferred_shape} from {suffix.upper()} file")
 

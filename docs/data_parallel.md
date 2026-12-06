@@ -11,7 +11,7 @@ python3 tensorlang.py --ddp --nproc 4 --ddp-same-gpu train.tl     # several work
 
 ## A program for it
 
-The only change to a training program is where its data comes from. `{rank}` and `{world_size}` in a `load()` or `save()` path are replaced by the worker's values (and by `0` and `1` in an ordinary run, so the same program also runs on one process).
+The only change to a training program is where its data comes from. `{rank}` and `{world_size}` in a `load()` or `save()` path are replaced by the worker's values (and by `0` and `1` in an ordinary run, so the same program also runs on one process). Inside the training loop the loop variable can be added to the path, so that every step of every worker reads its own batch: `load("data/rank{rank}/batch_{step}.npy")` reads `batch_0.npy` of this worker's directory at step 0, `batch_1.npy` at step 1, and so on. The files must all have the declared shape.
 
 ```text
 let x: Tensor[f32, (32, 8)] = load("data/x_{rank}.npy")        # this worker's shard
@@ -109,7 +109,12 @@ python3 tools/ddp_check.py                          # two-layer network, SGD, 2 
 python3 tools/ddp_check.py --optimizer both         # SGD, then Adam
 python3 tools/ddp_check.py --model gpt              # 2-layer micro-GPT with Adam, one sequence per worker
 python3 tools/ddp_check.py --ranks 4 --same-gpu     # four workers on one card
+python3 tools/ddp_check.py --model f16-overflow     # f16 with dynamic loss scaling, one worker overflows at one step
 ```
+
+`--model f16-overflow` checks what the unit tests cannot: that a worker which did *not* overflow still skips the step and halves the loss scale because another one did. It runs a small f16 regression with `# loss_scale: dynamic 64 1000`, each worker loading its own batch at every step (`load("x_{rank}_{step}.npy")`). At one step worker 1 gets a batch whose scaled gradient is about 2.5 times the f16 limit, so it becomes `inf`; every other batch on every worker stays far below it. The check passes if every worker reports exactly one overflow, at that iteration, with the scale going 64 → 32 (it reads the `--debug` output of each worker: worker 0's from the terminal, the others' from `cache/ddp_logs/rank{r}.log`), if the scale is 64, 64, 64, 32, 32, 32 over the six iterations on every worker, if the workers end with bit-identical weights, and if those weights match a float64 run that does not take the skipped step (to 5e-3, which is about ten times the f16 rounding). Without the shared flag, worker 0 would average an `inf` into its weights. It runs the NumPy backward only, since the GPU backward's f16 behaviour is not part of the question.
+
+The program updates with the built-in `sgd`, on purpose. An overflow step skips built-in optimizers but not a hand-written update (`w = minus(w, mult(lr, w_grad))`), which runs on the previous iteration's gradient; the first version of the check used one and failed in the final-weights comparison by 1.6e-2, exactly one stale step, while the three checks about the flag itself passed on two GTX 1080 Ti.
 
 The two-layer network is trained on the whole batch and on shards, and the final weights are compared. The micro-GPT (`embedding`, `layer_norm`, `softmax`, `gelu`, `softmax_cross_entropy`) has no batch dimension, so there is no whole-batch run: every worker trains on its own sequence and the result is compared with a float64 NumPy reference that averages the per-sequence gradients, with the gradients after one step, the workers after five Adam steps and the last-step loss of every worker as the checks.
 
@@ -139,7 +144,7 @@ A data-parallel failure is reported as `[COMPILER] Data-parallel error on rank N
 * Gradients travel through host memory over TCP, not NCCL. NCCL becomes sensible once gradients stay on the device (the Stage 2 item in Future Work).
 * POSIX only (the shared kernel build uses file locking), and tested on Linux.
 * No explicit collectives in the language yet: averaging happens automatically after `backward()`.
-* Verified on toy models (a two-layer network and a 2-layer micro-GPT); realistic sizes, f16 with an overflow on one worker only, and more than 2 GPUs are not covered. The speed-up was measured on one machine.
+* Verified on toy models (a two-layer network and a 2-layer micro-GPT); realistic sizes and more than 2 GPUs are not covered, and f16 with an overflow on one worker only is checked by `--model f16-overflow`, run so far on two GPUs (see the paragraph under *Checking that it works*). The speed-up was measured on one machine.
 * Gradients of tensors computed from `with grad` tensors are not averaged (see What is synchronised).
 * On a model whose gradients are around 14 MB (the d256 micro-GPT) two GPUs were no faster than one on that machine (see Speed).
 

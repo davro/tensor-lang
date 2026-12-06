@@ -124,7 +124,9 @@ Python-side launches, and the backward's NumPy ops and bookkeeping.
   its own hand-written backward. Before it writes anything it checks the reference against finite differences, runs ten
   deliberate bugs (no causal mask, wrong scale, a missing residual, relu for gelu, SGD for Adam, and so on) and refuses to write
   unless each one changes the result, and checks that float32 rounding alone would not fail the runner. The default writes
-  `tests/probe_micro_gpt_train.tl`. `--perf` writes a larger program without a reference, for profiling:
+  `build/micro_gpt_train.tl` and its weights in `build/micro_gpt_train/`, which git ignores; `--update-probe` is the one flag that
+  regenerates the committed `tests/probe_micro_gpt_train.tl` and `tests/fixtures/micro_gpt/` (until v0.5.11 the defaults *were* those
+  files, so a run without flags overwrote a test). `--perf` writes a larger program without a reference, for profiling:
   `--perf --dim 128 --seq 64 --layers 4 --vocab 256 --ff-mult 4 --steps 20 --out-tl build/micro_gpt_perf.tl --weights build/micro_gpt_perf`.
 * **`tools/compare_micro_gpt.py`** compares what the GPU produced with the reference. For gradients, generate with
   `--no-optimizer --steps 1`, run with `--cache-layers`, then `compare_micro_gpt.py --grads`: float32 noise is about 1e-6
@@ -137,7 +139,7 @@ Python-side launches, and the backward's NumPy ops and bookkeeping.
 * A 162M-parameter, 12-layer GPT (width 768, vocabulary 50,257, sequence 64) with random weights ran three Adam steps on one
   11 GB card at about 10.8 s per step (warm). That is a stress test, not a trained model, and it was not compared with a
   reference at that size. Memory is about 16 bytes per parameter for the weights, gradients and Adam state.
-* **One fixed batch.** `load()` cannot be indexed by the loop counter, so a loop cannot see a different batch each step.
+* **One file per iteration.** A `load()` in a loop reads a different batch at each step when its path names the loop variable (`load("batch_{step}.npy")`; see the README's Load section). It reads one file per iteration, each of the declared shape, so a run of N steps needs N files (per worker, with `{rank}` in the path too); there is no shuffling and no wrap-around. A path without the loop variable still reads the same file every iteration.
 * **Backward is mostly CPU.** Only `matmul` and `gelu` can run on the GPU, so every other op's backward runs in NumPy.
   Forward results are still copied to the host after each kernel.
 * **No multi-head training generator yet.** The generator above uses one head and separate q, k and v; GPT-2 has 12 heads and
@@ -155,4 +157,4 @@ Python-side launches, and the backward's NumPy ops and bookkeeping.
 | `tools/make_micro_gpt_train.py` | Training-program generator with a float64 reference and a mutation check |
 | `tools/compare_micro_gpt.py` | GPU results against the reference (final weights, or `--grads`) |
 | `tools/check_adam_bias.py` | Accuracy of Adam's bias correction on your GPU |
-| `tools/ddp_check.py` | Data-parallel training against whole-batch training: same final weights on every rank and as one process (see `docs/handovers/HANDOVER_MULTI_GPU.md`) |
+| `tools/ddp_check.py` | Data-parallel training against whole-batch training: same final weights on every rank and as one process (see `docs/handovers/HANDOVER_MULTI_GPU.md`); `--model f16-overflow` checks the shared overflow flag with an f16 run where one worker overflows |

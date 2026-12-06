@@ -6,6 +6,7 @@
     python3 tools/ddp_check.py --backward gpu          # only with TENSORLANG_GPU_BACKWARD=1
     python3 tools/ddp_check.py --optimizer adam        # Adam instead of plain SGD (sgd, adam or both)
     python3 tools/ddp_check.py --model gpt             # the micro-GPT of make_micro_gpt_train.py, one sequence per rank
+    python3 tools/ddp_check.py --model f16-overflow    # f16 with dynamic loss scaling, one rank overflows at one step
     python3 tools/ddp_check.py --keep                  # leave build/ddp_check and the cache outputs for inspection
 
 It builds a small regression problem (a two-layer network with a GELU, mean-squared-error loss, plain SGD or Adam), writes the
@@ -25,6 +26,12 @@ It runs both and compares the final weights:
 With equal shards and a mean loss, the average of the shard gradients is exactly the gradient of the whole batch, so any
 real difference between the first two means gradients, parameters or the optimizer step went wrong on some rank.
 Exit status 0 if every check passes. Run it from the repository root (it changes there itself).
+
+--model f16-overflow checks the one part of the shared overflow flag that unit tests cannot reach: an f16 run with dynamic loss
+scaling where a single rank overflows. Every rank loads its own batch at every step (load("x_{rank}_{step}.npy")); at one step
+rank 1 gets a batch large enough that its scaled gradient exceeds the f16 range while every other rank's stays small. All ranks
+must then skip that optimizer step and halve the loss scale together, and end with identical weights that match a float64
+run which skips the same step. See the comment above F16_ROWS for what is checked and from where.
 """
 import argparse
 import math
@@ -438,15 +445,198 @@ def check_gpt(root, ranks, same_gpu, backward, run=subprocess.run, base_env=None
     return results
 
 
+# ----------------------------------------------------------------------------------------------------------------
+# f16 with dynamic loss scaling, and an overflow on one rank only
+# ----------------------------------------------------------------------------------------------------------------
+#
+# The exchange of the overflow flag is unit-tested (tests/python/test_dist*.py, test_ddp_training.py), but only a real run
+# shows that the executor then does the same thing on every rank. One rank must be able to overflow while the others do not:
+#
+#   data      linear regression in f16 with the built-in sgd, w (2, 1), four rows per rank per step, loaded as
+#             x_{rank}_{step}.npy, with the loss
+#             scale starting at 64 (# loss_scale: dynamic 64 1000). Ordinary batches have x in [0.5, 2]: their scaled gradient
+#             is about 60, far from the f16 limit of 65504. At step F16_BAD_STEP rank F16_BAD_RANK gets x in [30, 45] and
+#             y = 0: its scaled gradient is over twice the limit and becomes inf. Every other rank, at every step, stays small.
+#   expected  every rank sees the overflow, although all but one did not cause it: at iteration F16_BAD_STEP + 1 the scale goes
+#             64 -> 32 on every rank (and nowhere else), the optimizer step is skipped by all, and the weights end identical
+#             on every rank and equal (to f16 rounding) to a float64 run of the same steps without the skipped one.
+#   evidence  the debug lines of each rank: rank 0 prints to the terminal, the others to cache/ddp_logs/rank{r}.log. Without
+#             the shared flag, rank 0 would apply a gradient averaged with an inf, and its weights would be NaN.
+#
+# Only the NumPy backward is run: the GPU backward covers matmul and gelu and its f16 behaviour is not part of this check.
+
+F16_ROWS, F16_DIM, F16_STEPS = 4, 2, 6
+F16_SCALE, F16_PATIENCE = 64.0, 1000          # initial loss scale; steps before it may grow (never reached in 6 steps)
+F16_LR = 0.01
+F16_BAD_RANK, F16_BAD_STEP = 1, 2
+F16_SEED = 11
+TOL_F16 = 5e-3                                # norm-wise, f16 weights against float64; the f16 rounding itself is about 5e-4
+F16_DIR = "ddp_check_f16"
+
+_NUM = r"([0-9][0-9.]*(?:[eE][+-]?[0-9]+)?)"
+OVERFLOW_LINE = re.compile(r"for loop iter (\d+): overflow detected[^\n]*?scale " + _NUM + r" -> " + _NUM)
+SCALE_LINE = re.compile(r"for loop iter (\d+): loss=\S+ \(scale=" + _NUM + r"\)")
+
+
+def f16_batches(ranks, steps=F16_STEPS, seed=F16_SEED):
+    """{(rank, step): (x, y)} as float16 arrays; the batch of (F16_BAD_RANK, F16_BAD_STEP) is the one that overflows."""
+    if ranks <= F16_BAD_RANK:
+        raise ValueError(f"the f16 overflow scenario needs more than {F16_BAD_RANK} rank(s): rank {F16_BAD_RANK} overflows")
+    rng = np.random.default_rng(seed)
+    out = {}
+    for step in range(steps):
+        for rank in range(ranks):
+            bad = rank == F16_BAD_RANK and step == F16_BAD_STEP
+            x = rng.uniform(30, 45, (F16_ROWS, F16_DIM)) if bad else rng.uniform(0.5, 2, (F16_ROWS, F16_DIM))
+            y = np.zeros((F16_ROWS, 1)) if bad else rng.uniform(0.5, 3, (F16_ROWS, 1))
+            out[(rank, step)] = (x.astype(np.float16), y.astype(np.float16))
+    return out
+
+
+def f16_initial_weights(ranks):
+    """Rank 0 starts from [[0.5], [0.5]]; every other rank from different weights, so the start-up broadcast is part of the run."""
+    rng = np.random.default_rng(F16_SEED + 1)
+    w0 = np.full((F16_DIM, 1), 0.5, dtype=np.float16)
+    return [w0] + [(w0.astype(np.float32) + 0.1 * rng.standard_normal(w0.shape)).astype(np.float16) for _ in range(1, ranks)]
+
+
+def f16_program_text(directory, steps=F16_STEPS):
+    """The update is the built-in `sgd`, on purpose: an overflow step skips built-in optimizers, but not a hand-written
+    update such as `w = minus(w, mult(lr, w_grad))`, which runs on the gradient of the previous iteration (the first
+    version of this check used one and failed by 1.6e-2, exactly one stale step; see RELEASES.md, v0.5.11)."""
+    return f"""# loss_scale: dynamic {F16_SCALE:g} {F16_PATIENCE}
+let w: Tensor[f16, ({F16_DIM}, 1)] = load("{directory}/w_{{rank}}.npy") with grad
+
+for step in range({steps}) {{
+    let x: Tensor[f16, ({F16_ROWS}, {F16_DIM})] = load("{directory}/x_{{rank}}_{{step}}.npy")
+    let y_true: Tensor[f16, ({F16_ROWS}, 1)] = load("{directory}/y_{{rank}}_{{step}}.npy")
+    let y_pred = matmul(x, w)
+    let loss = mse_loss(y_pred, y_true)
+    backward(loss)
+    sgd(w, w_grad, {F16_LR})
+}}
+
+save(w, "w_final.npy")
+"""
+
+
+def write_f16_problem(root, ranks, steps=F16_STEPS):
+    """Write data and program under root/build/ddp_check_f16; return the program path relative to root."""
+    base = Path(root) / "build" / F16_DIR
+    if base.exists():
+        shutil.rmtree(base)
+    data = base / f"w{ranks}"
+    data.mkdir(parents=True)
+    for (rank, step), (x, y) in f16_batches(ranks, steps).items():
+        np.save(data / f"x_{rank}_{step}.npy", x)
+        np.save(data / f"y_{rank}_{step}.npy", y)
+    for rank, w in enumerate(f16_initial_weights(ranks)):
+        np.save(data / f"w_{rank}.npy", w)
+    rel = Path("build") / F16_DIR
+    (base / f"w{ranks}.tl").write_text(f16_program_text(str(rel / f"w{ranks}"), steps))
+    return rel / f"w{ranks}.tl"
+
+
+def f16_expected(ranks, steps=F16_STEPS, skip_bad=True):
+    """Final weights in float64 for rank 0's starting weights: each step moves by the mean over ranks of the shard gradients
+    (2/n) x^T (x w - y) times F16_LR; with skip_bad the step F16_BAD_STEP is not taken (all ranks skip it)."""
+    batches = f16_batches(ranks, steps)
+    w = f16_initial_weights(ranks)[0].astype(np.float64)
+    lr = F16_LR
+    for step in range(steps):
+        if skip_bad and step == F16_BAD_STEP:
+            continue
+        grads = []
+        for rank in range(ranks):
+            x, y = (a.astype(np.float64) for a in batches[(rank, step)])
+            grads.append((2.0 / F16_ROWS) * x.T @ (x @ w - y))
+        w = w - lr * np.mean(grads, axis=0)
+    return w
+
+
+def parse_overflow_log(text):
+    """From one rank's debug output: ([(iteration, old scale, new scale), ...] overflow events, {iteration: scale used})."""
+    events = [(int(i), float(a), float(b)) for i, a, b in OVERFLOW_LINE.findall(text)]
+    scales = {int(i): float(sc) for i, sc in SCALE_LINE.findall(text)}
+    return events, scales
+
+
+def check_f16_overflow(root, ranks, same_gpu, run=subprocess.run, base_env=None):
+    """Run the f16 scenario; return a list of (label, passed, detail, informational), like check()."""
+    root = Path(root)
+    prog = write_f16_problem(root, ranks)
+    env = dict(os.environ if base_env is None else base_env)
+    env.pop("TENSORLANG_GPU_BACKWARD", None)
+    cache = root / "cache" / "build" / F16_DIR
+    shutil.rmtree(cache, ignore_errors=True)
+    shutil.rmtree(root / "cache" / "ddp_logs", ignore_errors=True)
+
+    flags = ["--ddp", "--nproc", str(ranks)] + (["--ddp-same-gpu"] if same_gpu else []) + ["--debug"]
+    multi = run_program(root, [*flags, str(prog)], env, run)
+    if multi.returncode != 0:
+        return [("data-parallel run", False, f"exit code {multi.returncode}\n{(multi.stdout + multi.stderr)[-1500:]}", False)]
+
+    out_dir = cache / f"w{ranks}.tl" / f"ws{ranks}"
+    try:
+        finals = [np.load(out_dir / f"rank{r}" / "w_final.npy") for r in range(ranks)]
+    except FileNotFoundError as exc:
+        return [("outputs", False, f"the run exited normally but did not write {exc.filename}; did it reach save()?", False)]
+
+    texts = {0: multi.stdout + multi.stderr}
+    for r in range(1, ranks):
+        log = root / "cache" / "ddp_logs" / f"rank{r}.log"
+        texts[r] = log.read_text(errors="replace") if log.exists() else ""
+
+    results = []
+    drift = [r for r in range(1, ranks) if finals[r].tobytes() != finals[0].tobytes()]
+    results.append(("ranks identical", not drift,
+                    "all ranks ended with identical weights" if not drift else
+                    f"rank(s) {drift} differ from rank 0: " + "; ".join(f"rank {r} {finals[r].ravel().tolist()}" for r in [0] + drift), False))
+
+    want_event = [(F16_BAD_STEP + 1, F16_SCALE, F16_SCALE / 2)]
+    parsed = {r: parse_overflow_log(texts[r]) for r in range(ranks)}
+    wrong = {r: parsed[r][0] for r in range(ranks) if parsed[r][0] != want_event}
+    detail = (f"every rank reported one overflow, at iteration {want_event[0][0]}, scale {want_event[0][1]:g} -> {want_event[0][2]:g}"
+              f" (rank {F16_BAD_RANK} caused it; the others did not)" if not wrong else
+              f"expected exactly {want_event} on every rank; got " + "; ".join(f"rank {r}: {ev}" for r, ev in wrong.items())
+              + ("" if all(texts[r] for r in wrong) else " (a rank's debug output was empty: is --debug passed through, "
+                                                       "and does cache/ddp_logs/rank<r>.log exist?)"))
+    results.append(("overflow seen by all", not wrong, detail, False))
+
+    want_scales = {i + 1: (F16_SCALE if i <= F16_BAD_STEP else F16_SCALE / 2) for i in range(F16_STEPS)}
+    bad_scale = {r: parsed[r][1] for r in range(ranks) if parsed[r][1] != want_scales}
+    results.append(("scale agreed", not bad_scale,
+                    f"every rank ran iterations 1-{F16_STEPS} at scales {[want_scales[i] for i in sorted(want_scales)]}" if not bad_scale else
+                    f"expected {want_scales}; got " + "; ".join(f"rank {r}: {sc}" for r, sc in bad_scale.items()), False))
+
+    skip, noskip = f16_expected(ranks, skip_bad=True), f16_expected(ranks, skip_bad=False)
+    worst = max(rel_diff(finals[r], skip) for r in range(ranks))
+    results.append(("skipped step skipped", worst <= TOL_F16,
+                    f"worst relative difference from the float64 run that skips step {F16_BAD_STEP}: {worst:.2e} "
+                    f"(tolerance {TOL_F16:.0e}); without the skip the weights would be {noskip.ravel().tolist()}", False))
+
+    gap = rel_diff(skip, noskip)
+    results.append(("scenario discriminates", gap > 10 * TOL_F16,
+                    f"skipping the step or not changes the weights by {gap:.2e}, {gap / TOL_F16:.0f}x the tolerance", False))
+
+    w0 = f16_initial_weights(ranks)[0]
+    moved = min(rel_diff(finals[r], w0) for r in range(ranks))
+    finite = all(np.isfinite(f).all() for f in finals)
+    results.append(("weights finite and moved", finite and moved > 1e-3,
+                    f"smallest relative change from the start: {moved:.2e}" + ("" if finite else "; a rank ended with NaN or inf"), False))
+    return results
+
+
 def main(argv=None, run=subprocess.run):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--ranks", type=int, default=2, help="number of data-parallel ranks (default 2; must divide %d)" % N_ROWS)
     ap.add_argument("--same-gpu", action="store_true", help="run every rank on one GPU (development)")
     ap.add_argument("--backward", choices=("both", "gpu", "numpy"), default="both",
                     help="which backward to check (default both: NumPy, then the GPU backward)")
-    ap.add_argument("--model", choices=("mlp", "gpt"), default="mlp",
+    ap.add_argument("--model", choices=("mlp", "gpt", "f16-overflow"), default="mlp",
                     help="mlp: the two-layer GELU network (default). gpt: the micro-GPT of make_micro_gpt_train.py "
-                         "(embedding, layer_norm, softmax, gelu, softmax_cross_entropy, Adam), one sequence per rank")
+                         "(embedding, layer_norm, softmax, gelu, softmax_cross_entropy, Adam), one sequence per rank. "
+                         "f16-overflow: f16 with dynamic loss scaling where one rank overflows at one step (NumPy backward only)")
     ap.add_argument("--optimizer", choices=("sgd", "adam", "both"), default="sgd",
                     help="which optimizer to check (default sgd; adam moves every weight by about lr per step)")
     ap.add_argument("--tol", type=float, default=None,
@@ -460,6 +650,22 @@ def main(argv=None, run=subprocess.run):
     modes = ["numpy", "gpu"] if a.backward == "both" else [a.backward]
     optimizers = list(OPTIMIZERS) if a.optimizer == "both" else [a.optimizer]
     failed = False
+    if a.model == "f16-overflow":
+        if a.backward == "gpu":
+            print("the f16-overflow check runs the NumPy backward only (the GPU backward covers matmul and gelu); "
+                  "use --backward numpy or leave the default", file=sys.stderr)
+            return 2
+        if a.ranks <= F16_BAD_RANK:
+            print(f"the f16-overflow check needs at least {F16_BAD_RANK + 1} ranks: rank {F16_BAD_RANK} is the one that overflows",
+                  file=sys.stderr)
+            return 2
+        print(f"\n== {a.ranks} rank(s), NumPy backward, f16 with dynamic loss scaling, rank {F16_BAD_RANK} overflows at step "
+              f"{F16_BAD_STEP} ==")
+        for label, ok, detail, info in check_f16_overflow(root, a.ranks, a.same_gpu, run=run):
+            status = "PASS" if ok else ("note" if info else "FAIL")
+            print(f"  {status:<5}{label:<26}{detail}")
+            failed = failed or (not ok and not info)
+        modes, optimizers = [], []
     if a.model == "gpt":
         for mode in modes:
             print(f"\n== {a.ranks} rank(s), {mode} backward, micro-GPT with Adam ==")
@@ -478,8 +684,9 @@ def main(argv=None, run=subprocess.run):
                 print(f"  {status:<5}{label:<22}{detail}")
                 failed = failed or (not ok and not info)
     if not a.keep:
-        shutil.rmtree(root / "build" / "ddp_check", ignore_errors=True)
-        shutil.rmtree(root / "cache" / "build" / "ddp_check", ignore_errors=True)
+        for d in ("ddp_check", F16_DIR):
+            shutil.rmtree(root / "build" / d, ignore_errors=True)
+            shutil.rmtree(root / "cache" / "build" / d, ignore_errors=True)
     print("\n" + ("FAILED" if failed else "all checks passed"))
     return 1 if failed else 0
 

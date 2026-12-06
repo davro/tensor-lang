@@ -33,7 +33,8 @@ from tensorlang.execution import ExecutionMixin, TensorLangRuntimeError
 from tensorlang.fusion import fuse_elementwise_chains
 from tensorlang.io import IOMixin
 from tensorlang.interop import InteropMixin
-from tensorlang.kernel_cache import KernelCacheError, build_kernel_shared, cache_dirs
+from tensorlang.kernel_cache import (FAILED_SOURCE, KernelCacheError, build_kernel, build_kernel_shared,
+                                     cache_dirs)
 from tensorlang.kernel_generator import KernelGenerator
 from tensorlang.tensor_lang import TensorLang
 from tensorlang.type_checker import _is_scalar_shape, type_checker
@@ -847,56 +848,40 @@ class TensorCompiler(CodegenMixin, ExecutionMixin, IOMixin, InteropMixin):
                     kernel_cu_path = kernel_dir / "kernel.cu"
                     kernel_so_path = kernel_dir / "kernel.so"
 
-                    if self.world_size > 1:
-                        # Data-parallel run: every rank generates the same code; the first to get the lock builds it,
-                        # the others reuse it. After this call the kernel is complete, whoever built it.
-                        def _nvcc(cu, so):
-                            subprocess.run(
-                                ["nvcc", "-o", so, "--shared", "-Xcompiler", "-fPIC", "-lcudart", "-lcublas", cu],
-                                check=True,
-                            )
-
-                        try:
-                            build_kernel_shared(kernel_dir, cuda_code, _nvcc)
-                        except subprocess.CalledProcessError as e:
-                            self.tensorlang.print(message=f"[COMPILER] CUDA Compile: error {e}")
-                            sys.exit(1)
-                        except KernelCacheError as e:
-                            self.tensorlang.print(message=f"[COMPILER] Error: {e}")
-                            sys.exit(1)
-                        already_compiled = True
-                    else:
-                        already_compiled = (
-                            kernel_so_path.exists()
-                            and kernel_cu_path.exists()
-                            and kernel_cu_path.read_text() == cuda_code
+                    def _nvcc(cu, so):
+                        subprocess.run(
+                            ["nvcc", "-o", so, "--shared", "-Xcompiler", "-fPIC", "-lcudart", "-lcublas", cu],
+                            check=True,
                         )
 
-                    if already_compiled:
-                        if self.debug_mode:
+                    # Both builds compile to temporary names and move the library, then the source, into place, so a
+                    # failed or interrupted nvcc never leaves a kernel.cu that does not describe kernel.so.
+                    try:
+                        if self.world_size > 1:
+                            # Data-parallel run: every rank generates the same code; the first to get the lock builds
+                            # it, the others reuse it. After this call the kernel is complete, whoever built it.
+                            build_kernel_shared(kernel_dir, cuda_code, _nvcc)
+                            already_compiled = True
+                        else:
+                            already_compiled = not build_kernel(kernel_dir, cuda_code, _nvcc)
+                    except subprocess.CalledProcessError as e:
+                        self.tensorlang.print(message=f"[COMPILER] CUDA Compile: error {e}")
+                        if self.world_size <= 1:
+                            self.tensorlang.print(
+                                message=f"[COMPILER] CUDA Compile: the source that failed is kept in {kernel_dir / FAILED_SOURCE}")
+                        sys.exit(1)
+                    except KernelCacheError as e:
+                        self.tensorlang.print(message=f"[COMPILER] Error: {e}")
+                        sys.exit(1)
+
+                    if self.debug_mode:
+                        if already_compiled:
                             self.tensorlang.print(
                                 message=f"[COMPILER] CUDA Compile: kernel unchanged, reusing cached {kernel_so_path}"
                             )
-                    else:
-                        with open(kernel_cu_path, "w") as f:
-                            f.write(cuda_code)
-                            if self.debug_mode:
-                                self.tensorlang.print(message=f"[COMPILER] CUDA Compile: {kernel_cu_path} written!")
-
-                        try:
-                            subprocess.run(
-                                [
-                                    "nvcc", "-o", str(kernel_so_path),
-                                    "--shared", "-Xcompiler", "-fPIC", "-lcudart", "-lcublas",
-                                    str(kernel_cu_path),
-                                ],
-                                check=True,
-                            )
-                            if self.debug_mode:
-                                self.tensorlang.print(message=f"[COMPILER] CUDA Compile: {kernel_so_path} compiled!")
-                        except subprocess.CalledProcessError as e:
-                            self.tensorlang.print(message=f"[COMPILER] CUDA Compile: error {e}")
-                            sys.exit(1)
+                        else:
+                            self.tensorlang.print(message=f"[COMPILER] CUDA Compile: {kernel_cu_path} written!")
+                            self.tensorlang.print(message=f"[COMPILER] CUDA Compile: {kernel_so_path} compiled!")
 
                     if self.transpile:
                         try:
