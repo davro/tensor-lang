@@ -14,7 +14,7 @@ import pycuda.driver as cuda
 from ctypes import c_float, c_int, c_void_p
 from pathlib import Path
 
-from tensorlang import dist, loop_vars
+from tensorlang import dist, loop_vars, operand_check
 from tensorlang.tensor_lang import TensorLang
 from tensorlang.constants import dtype_numpy, OPTIMIZER_NAMES
 
@@ -1026,6 +1026,7 @@ class ExecutionMixin:
                 scale = self._current_scale if getattr(self, "_current_scale", None) is not None else (self._loss_scale if getattr(self, "_loss_scale", None) is not None else 1.0)
 
                 self.comp_graph.gradients = {}
+                self.comp_graph.operand_check = operand_check.arm(env, gpu_allocs, self._np_dtype, cuda)
                 self.comp_graph.backward(loss_name, scale=scale)
                 reached = self.comp_graph.reachable_tensors(loss_name)
 
@@ -1509,6 +1510,7 @@ class ExecutionMixin:
 
         try:
             self.comp_graph.gradients = {}
+            self.comp_graph.operand_check = operand_check.arm(env, gpu_allocs, self._np_dtype, cuda)
             self.comp_graph.backward(loss_name, scale=scale, active_branch_path=self.comp_graph.active_branch_path)
             reached = self.comp_graph.reachable_tensors(loss_name, self.comp_graph.active_branch_path)
 

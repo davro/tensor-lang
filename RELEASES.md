@@ -7,6 +7,7 @@ Newest release first.
 ## v0.5.12 (in progress)
 
 * Fixed: on an overflow the gradients are now written as zeros, at both backward sites (one shared method, `_write_gradients`). A hand-written plain SGD update no longer runs on the previous iteration's gradient. Rules with state or weight decay still change the weights. Unit-tested with the real executor and autograd and `pycuda` mocked. On 2x GTX 1080 Ti: 326/326 `.tl` tests, 440 unit tests and the f16 overflow check pass; no GPU run exercises a hand-written update across an overflow
+* Added: `TENSORLANG_GPU_BACKWARD_CHECK=1` (with the GPU backward) compares the device buffer of every `matmul` and `gelu` operand with the host array the call used, and prints a summary at exit. A diagnostic ahead of reusing those buffers; gradients are computed as before. Unit-tested with `pycuda` mocked. On 2x GTX 1080 Ti: 1750/1750 operands match on the d256 benchmark program and 493/493 across the `.tl` suite (326/326 pass)
 * Fixed: the collector's `core` preset was missing five modules of the package; a unit test now checks it against `git ls-files`
 
 ## v0.5.11 (released) — wider checks and the small gaps

@@ -42,6 +42,9 @@ class ComputationGraph:
         # Gradient names (e.g. "w1") that a backward pass has already written
         # to their <name>_grad variable during the current compile.
         self.grads_written: set[str] = set()
+        # Set by the executor for TENSORLANG_GPU_BACKWARD_CHECK: called as (op, operand name, host array) for each
+        # forward operand of a backward call the GPU handled (tensorlang/operand_check.py).
+        self.operand_check = None
 
     def register_tensor(self, name: str, value: np.ndarray, requires_grad: bool = False):
         self.tensors[name] = value
@@ -401,6 +404,9 @@ class ComputationGraph:
         gpu = _gpu_backward.matmul_backward(a_val, b_val, og) if _gpu_backward.enabled() else None
         if gpu is not None:
             grad_a, grad_b = gpu
+            if self.operand_check:
+                self.operand_check("matmul", a, a_val)
+                self.operand_check("matmul", b, b_val)
         else:
             grad_a = og @ b_val.swapaxes(-2, -1)
             grad_b = a_val.swapaxes(-2, -1) @ og
@@ -433,6 +439,8 @@ class ComputationGraph:
         x = self.tensors[inp]
         gpu = _gpu_backward.gelu_backward(x, output_grad) if _gpu_backward.enabled() else None
         if gpu is not None:
+            if self.operand_check:
+                self.operand_check("gelu", inp, x)
             self._accumulate_grad(inp, gpu)
             return
         # normal_cdf is vectorised NumPy; the per-element np.vectorize(math.erf) it replaced took 13 ms for 32K elements
