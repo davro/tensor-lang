@@ -45,6 +45,8 @@ PRESETS = {
         "tensorlang.py", "tensorlang/gpu.py",
         "tensorlang/dist.py", "tensorlang/launcher.py", "tensorlang/kernel_cache.py",
         "tensorlang/test_runner.py", "tensorlang/tensor_verifier.py",
+        "tensorlang/__init__.py", "tensorlang/app_runner.py", "tensorlang/loop_vars.py", "tensorlang/special.py",
+        "tensorlang/generators/__init__.py",
         "tensorlang/generators/base.py", "tensorlang/generators/nn.py", "tensorlang/generators/shapes.py",
         "tensorlang/generators/comparisons.py", "tensorlang/generators/elementwise.py",
         "tensorlang/generators/reductions.py", "tensorlang/generators/unary.py",

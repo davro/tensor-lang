@@ -1058,33 +1058,10 @@ class ExecutionMixin:
                                     f"(scale={scale})"
                         )
 
+                # Written on an overflow too (as zeros), so that no statement sees the previous iteration's gradient.
+                self._write_gradients(reached, scale, overflow, tensors, gpu_allocs, env, cuda)
+
                 if not overflow:
-                    for grad_name in self.comp_graph.requires_grad:
-                        if (grad_name in self.comp_graph.gradients
-                                and not self.comp_graph.keeps_previous_gradient(grad_name, reached)):
-                            self.comp_graph.grads_written.add(grad_name)
-                            grad_tensor = self.comp_graph.gradients[grad_name]
-                            # Unscale gradients before optimizer step
-                            if scale != 1.0 and scale != 0.0:
-                                grad_tensor = grad_tensor / scale
-                            self.comp_graph.gradients[grad_name] = grad_tensor
-                            grad_tensor_name = f"{grad_name}_grad"
-                            tensors[grad_tensor_name] = grad_tensor
-
-                            self._upload_gradient(grad_tensor_name, grad_tensor, gpu_allocs, cuda)
-
-                            # Use actual gradient dtype, not forward tensor dtype
-                            if grad_tensor.dtype == np.float16:
-                                grad_dtype_name = "f16"
-                            elif grad_tensor.dtype == np.float64:
-                                grad_dtype_name = "f64"
-                            else:
-                                grad_dtype_name = "f32"
-                            env[grad_tensor_name] = {
-                                "dtype": grad_dtype_name,
-                                "shape": tuple(int(d) for d in grad_tensor.shape),
-                            }
-
                     # Dynamic scale growth
                     if getattr(self, "dynamic_loss_scale", False) and not overflow:
                         self._scale_growth_counter = getattr(self, "_scale_growth_counter", 0) + 1
@@ -1450,6 +1427,44 @@ class ExecutionMixin:
             return True
         return False
 
+    def _write_gradients(self, reached, scale, overflow, tensors, gpu_allocs, env, cuda, cache_file_dir=None):
+        """Write `<name>_grad` after a backward pass: host entry, GPU buffer and `env`. Both backward sites use this.
+
+        On a normal pass the gradient is unscaled. On an overflow it is written as zeros: built-in optimizers are
+        skipped (_skip_optimizer), but a hand-written update is an ordinary statement and still runs, and with zeros a
+        plain `w - lr * w_grad` leaves `w` alone. A rule with its own state or weight decay still changes `w`.
+        A gradient that this pass does not reach, and that an earlier pass wrote, is left as it is either way.
+        `cache_file_dir` is given by the caller that also saves `<name>_grad.npy` under --cache-layers."""
+        for grad_name in self.comp_graph.requires_grad:
+            if grad_name not in self.comp_graph.gradients:
+                continue
+            if self.comp_graph.keeps_previous_gradient(grad_name, reached):
+                continue
+            self.comp_graph.grads_written.add(grad_name)
+            grad_tensor = self.comp_graph.gradients[grad_name]
+            if overflow:
+                grad_tensor = np.zeros_like(grad_tensor)
+            else:
+                if scale != 1.0 and scale != 0.0:
+                    grad_tensor = grad_tensor / scale           # unscale before the optimizer step
+                self.comp_graph.gradients[grad_name] = grad_tensor
+            grad_tensor_name = f"{grad_name}_grad"
+            tensors[grad_tensor_name] = grad_tensor
+            self._upload_gradient(grad_tensor_name, grad_tensor, gpu_allocs, cuda)
+            # the gradient's own dtype, not the forward tensor's
+            if grad_tensor.dtype == np.float16:
+                grad_dtype_name = "f16"
+            elif grad_tensor.dtype == np.float64:
+                grad_dtype_name = "f64"
+            else:
+                grad_dtype_name = "f32"
+            env[grad_tensor_name] = {
+                "dtype": grad_dtype_name,
+                "shape": tuple(int(d) for d in grad_tensor.shape),
+            }
+            if self.cache_layers and cache_file_dir is not None:
+                np.save(cache_file_dir / f"{grad_tensor_name}.npy", grad_tensor)
+
     def _ddp_sync_gradients(self, reached, env):
         # Exchange only the gradients a program can name: `<tensor>_grad` exists for every `with grad` tensor. The
         # gradients of tensors derived from them are intermediate values of the backward pass; averaging them costs
@@ -1525,33 +1540,11 @@ class ExecutionMixin:
                     )
             else:
                 self._skip_optimizer = False
-                for grad_name in self.comp_graph.requires_grad:
-                    if grad_name not in self.comp_graph.gradients:
-                        continue
-                    if self.comp_graph.keeps_previous_gradient(grad_name, reached):
-                        continue
-                    self.comp_graph.grads_written.add(grad_name)
-                    grad_tensor = self.comp_graph.gradients[grad_name]
-                    if scale != 1.0 and scale != 0.0:
-                        grad_tensor = grad_tensor / scale
-                    self.comp_graph.gradients[grad_name] = grad_tensor
-                    grad_tensor_name = f"{grad_name}_grad"
-                    tensors[grad_tensor_name] = grad_tensor
-                    self._upload_gradient(grad_tensor_name, grad_tensor, gpu_allocs, cuda)
-                    if grad_tensor.dtype == np.float16:
-                        grad_dtype_name = "f16"
-                    elif grad_tensor.dtype == np.float64:
-                        grad_dtype_name = "f64"
-                    else:
-                        grad_dtype_name = "f32"
-                    env[grad_tensor_name] = {
-                        "dtype": grad_dtype_name,
-                        "shape": tuple(int(d) for d in grad_tensor.shape),
-                    }
-                    if self.cache_layers:
-                        grad_var_cache_path = cache_file_dir / f"{grad_tensor_name}.npy"
-                        np.save(grad_var_cache_path, grad_tensor)
 
+            self._write_gradients(reached, scale, self._overflow_detected, tensors, gpu_allocs, env, cuda,
+                                  cache_file_dir=cache_file_dir)
+
+            if not self._overflow_detected:
                 if getattr(self, "dynamic_loss_scale", False) and not self._overflow_detected:
                     self._scale_growth_counter = getattr(self, "_scale_growth_counter", 0) + 1
                     patience = getattr(self, "loss_scale_patience", 2000)

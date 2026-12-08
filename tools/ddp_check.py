@@ -501,9 +501,9 @@ def f16_initial_weights(ranks):
 
 
 def f16_program_text(directory, steps=F16_STEPS):
-    """The update is the built-in `sgd`, on purpose: an overflow step skips built-in optimizers, but not a hand-written
-    update such as `w = minus(w, mult(lr, w_grad))`, which runs on the gradient of the previous iteration (the first
-    version of this check used one and failed by 1.6e-2, exactly one stale step; see RELEASES.md, v0.5.11)."""
+    """The update is the built-in `sgd`: an overflow step skips it. A hand-written `w = minus(w, mult(lr, w_grad))` still
+    runs on such a step, on a zero gradient since v0.5.12 (before that on the previous iteration's one, which the first
+    version of this check showed as a 1.6e-2 error; see RELEASES.md, v0.5.11)."""
     return f"""# loss_scale: dynamic {F16_SCALE:g} {F16_PATIENCE}
 let w: Tensor[f16, ({F16_DIM}, 1)] = load("{directory}/w_{{rank}}.npy") with grad
 

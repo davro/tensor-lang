@@ -61,7 +61,7 @@ def local_gradient(x, y, w, scale):
 
 
 def simulate(ranks, steps=ddp_check.F16_STEPS, share_flag=True, halve=True, apply_overflowed_step=False, broadcast=True,
-             handwritten_update=False):
+             handwritten_update=False, stale_gradient=False):
     """What every rank does over the whole run. Returns (final weights per rank, debug text per rank).
 
     The update is the built-in sgd, as in the tool's program: an overflow step skips it, and it computes
@@ -71,9 +71,9 @@ def simulate(ranks, steps=ddp_check.F16_STEPS, share_flag=True, halve=True, appl
     halve=False (the scale is not reduced after an overflow), apply_overflowed_step=True (the step is taken anyway, with
     the true gradient), broadcast=False (ranks keep their own starting weights).
 
-    handwritten_update=True is not a fault of data parallelism but of the executor, found by the first GPU run of this check:
-    the update is `w = minus(w, mult(lr, w_grad))`, which an overflow does not skip; it runs with the w_grad of the
-    previous iteration, because no new gradient is written on an overflow."""
+    handwritten_update=True updates with `w = minus(w, mult(lr, w_grad))`, which an overflow does not skip: it runs on
+    the zero w_grad the executor writes then. stale_gradient=True is the behaviour before v0.5.12, found by the first GPU run
+    of this check: no gradient was written on an overflow, so that statement ran on the previous iteration's one."""
     batches = ddp_check.f16_batches(ranks, steps)
     start = ddp_check.f16_initial_weights(ranks)
     w = [start[0].copy() if broadcast else start[r].copy() for r in range(ranks)]
@@ -103,7 +103,7 @@ def simulate(ranks, steps=ddp_check.F16_STEPS, share_flag=True, halve=True, appl
                     else:
                         w[r] = (w[r].astype(np.float32) - lr32 * grad.astype(np.float32)).astype(np.float16)
                 stale[r] = grad
-            elif handwritten_update and stale[r] is not None:
+            elif handwritten_update and stale_gradient and stale[r] is not None:
                 w[r] = (w[r] - (lr16 * stale[r]).astype(np.float16)).astype(np.float16)           # runs on the old w_grad
             elif apply_overflowed_step:
                 exact = np.mean([(2.0 / ddp_check.F16_ROWS) * batches[(q, t)][0].astype(np.float64).T
@@ -271,14 +271,14 @@ class ExecutorPremiseTests(unittest.TestCase):
         self.assertNotIn("minus", OPTIMIZER_NAMES)
         src = (ROOT / "tensorlang" / "execution.py").read_text()
         self.assertIn('if _is_opt and getattr(self, "_skip_optimizer", False):', src)
-        # the unscaled gradients are written only when there was no overflow
-        self.assertIn("if not overflow:\n                    for grad_name in self.comp_graph.requires_grad:", src)
 
-    def test_a_handwritten_update_runs_on_the_previous_gradient_at_an_overflow_step(self):
+    def test_a_handwritten_update_no_longer_moves_the_weights_at_an_overflow_step(self):
         """The failure the first GPU run showed: the final weights were 1.59e-2 from the float64 run that skips the step, and
         one extra update with the previous iteration's gradient reproduces it (1.586e-2 here); f16 rounding alone is 5e-4."""
         ranks = 2
-        finals, _ = simulate(ranks, handwritten_update=True)
+        fixed, _ = simulate(ranks, handwritten_update=True)
+        self.assertLess(max(ddp_check.rel_diff(f, ddp_check.f16_expected(ranks)) for f in fixed), ddp_check.TOL_F16 / 5)
+        finals, _ = simulate(ranks, handwritten_update=True, stale_gradient=True)
         diff = max(ddp_check.rel_diff(f, ddp_check.f16_expected(ranks)) for f in finals)
         self.assertGreater(diff, 1.4e-2)
         self.assertLess(diff, 1.8e-2)

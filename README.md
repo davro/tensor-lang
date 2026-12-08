@@ -141,7 +141,7 @@ TensorLang is usable for small-to-medium static-shape ML programs, but several f
 * **NumPy interop is CPU-side only** — GPU-side zero-copy requires CUDA unified memory (deferred).
 * **Autograd N-D limitations** — `instance_norm` gradients are simplified. `batch_norm` gradients are exact for its forward (given statistics): `dx`, `dgamma` and `dbeta`; nothing flows to the running statistics.
 * **Dynamic loss scaling** — overflow detection works but scale growth interval defaults to 2000 steps; may need tuning for short training runs.
-* **Only built-in optimizers are skipped on an overflow.** When a step overflows, `sgd`, `adam` and the other built-in optimizers are skipped and the loss scale is halved, but the new gradients are not written. A hand-written update such as `w = minus(w, mult(lr, w_grad))` is an ordinary statement, so it still runs, on the `w_grad` of the previous iteration: one extra step with a stale gradient (the first run of the f16 data-parallel check showed this as a 1.6e-2 error in the final weights; with and without `--ddp`). With a dynamic loss scale, update with a built-in optimizer. What a hand-written update does if the very first iteration overflows has not been checked
+* **Only built-in optimizers are skipped on an overflow.** When a step overflows, `sgd`, `adam` and the other built-in optimizers are skipped, the loss scale is halved and every gradient that pass would have written is written as zeros. A hand-written update is an ordinary statement and still runs: `w = minus(w, mult(lr, w_grad))` then leaves `w` unchanged, but a rule with momentum or other state, or with weight decay, still changes it, and one that divides by the gradient norm without an epsilon gives NaN. `w_grad` reads as zero after such a step, including in `save`
 * **Data-parallel training (`--ddp`)** is one machine, host memory over TCP (no NCCL), POSIX only. Shards must be the same size and the loss a mean, or the averaged gradient is not the whole-batch gradient. Only the gradients of `with grad` tensors are averaged; the gradients of tensors computed from them stay as each worker computed them (they appear only in `.grad.npy` files under `--cache-layers`; `TENSORLANG_DDP_ALL_GRADIENTS=1` averages every gradient again). Checked against float64 on a two-layer GELU network (SGD and Adam) and on a 2-layer micro-GPT with Adam (`embedding`, `layer_norm`, `softmax`, `gelu`, `softmax_cross_entropy`; one sequence per worker), with 2 workers on 2 GPUs and 4 on one GPU, NumPy and GPU backward: workers end bit-identical and the exchanged gradients match the float64 mean gradient to about 1e-6. Not yet checked: realistic model sizes or more than 2 GPUs. An f16 run where only one worker overflows is checked by `tools/ddp_check.py --model f16-overflow`: on two GTX 1080 Ti every worker, including the one that did not overflow, saw the overflow and halved the loss scale together, 64 to 32, and the workers ended bit-identical. The speed-up is 1.69x, 1.34x and 0.99x for the three sizes measured, and there are no explicit collectives in the language yet. See [docs/data_parallel.md](docs/data_parallel.md).
 
 ---
@@ -532,7 +532,7 @@ sgd(w1, w1_grad, 0.01)   // still the gradient from loss1
 sgd(w2, w2_grad, 0.01)   // gradient from loss2
 ```
 
-There is no implicit gradient zeroing. If you call `sgd(...)` or `adam(...)` on a parameter after a pass that did not reach it, its previous gradient is applied again, as in PyTorch without `zero_grad()`. Gradients written by a run do not carry over to the next compile.
+There is no implicit gradient zeroing. If you call `sgd(...)` or `adam(...)` on a parameter after a pass that did not reach it, its previous gradient is applied again, as in PyTorch without `zero_grad()`. The one exception is a pass that overflows under loss scaling: the gradients it reaches are written as zeros. Gradients written by a run do not carry over to the next compile.
 
 Tested: separate parameters with an update after each pass, separate parameters with both updates deferred, and a parameter that no loss reaches (`autograd_multiple_backward`, `autograd_multiple_backward_deferred`, `autograd_unreached_param`).
 
@@ -1048,7 +1048,6 @@ Shipped releases are recorded in [RELEASES.md](RELEASES.md). This section is for
 
 ### Not yet scheduled
 
-* Dynamic loss scaling and hand-written updates: an overflow skips only the built-in optimizers, so `w = minus(w, mult(lr, w_grad))` runs on the previous gradient (see Known Limitations). Writing zero gradients on an overflow would make a plain SGD-style update a no-op, and would cover an overflow on the very first iteration; a hand-written rule with state, such as momentum, would still advance
 * Multi-head training generator (fused QKV, slicing) for fine-tuning GPT-2 small
 * Elementwise `sqrt`, `rsqrt`, `exp`, `log`, with gradients (RMSNorm, LLaMA-style models)
 * In-language generation; `where(cond, a, b)`; `fill` as an operand inside another call

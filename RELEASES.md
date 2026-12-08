@@ -4,6 +4,11 @@ Per-release history of what was done, found and fixed. For what is planned next,
 
 Newest release first.
 
+## v0.5.12 (in progress)
+
+* Fixed: on an overflow the gradients are now written as zeros, at both backward sites (one shared method, `_write_gradients`). A hand-written plain SGD update no longer runs on the previous iteration's gradient. Rules with state or weight decay still change the weights. Unit-tested with the real executor and autograd and `pycuda` mocked. On 2x GTX 1080 Ti: 326/326 `.tl` tests, 440 unit tests and the f16 overflow check pass; no GPU run exercises a hand-written update across an overflow
+* Fixed: the collector's `core` preset was missing five modules of the package; a unit test now checks it against `git ls-files`
+
 ## v0.5.11 (released) — wider checks and the small gaps
 
 * Done: the CPU `gelu` backward no longer calls `math.erf` once per element. `tensorlang/special.py` has `normal_cdf`, a pure-NumPy normal CDF (a Chebyshev fit of `erfc(z)·exp(z²)/t` with `t = 2/(2+z)`, evaluated by Horner; its 18 coefficients are computed from `math.erfc` on first use, so there is no table to trust). Both tails come from `erfc`, so there is no `1 + erf(x)` cancellation. Measured on the development machine (one CPU core, 32K elements): the CDF pass takes 1.10 ms against 3.96 ms for `np.vectorize(math.erf)`, and the whole backward 1.4 ms against 3.9 ms. Error against `math.erfc`: under 1e-15 absolute, under 1.2e-14 relative in the lower tail down to x = -8.4. The float32 gradient is bit-identical to the old code for |x| < 5 and differs by under 1e-14 beyond, where the old `erf` form carried 1e-16 of rounding noise. The `pdf` line is unchanged. Not yet measured: the step time of a real NumPy-backward run on the two-GPU machine (the 13 ms per call and 30% of the run quoted for v0.5.10)

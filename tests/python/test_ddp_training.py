@@ -270,7 +270,8 @@ class SourceWiringTests(unittest.TestCase):
 
     def test_both_gradient_upload_sites_go_through_the_filter(self):
         text = self.source("execution.py")
-        self.assertEqual(len(re.findall(r"self\._upload_gradient\(grad_tensor_name, grad_tensor, gpu_allocs, cuda\)", text)), 2)
+        self.assertEqual(len(re.findall(r"self\._upload_gradient\(grad_tensor_name, grad_tensor, gpu_allocs, cuda\)", text)), 1)
+        self.assertEqual(text.count("self._write_gradients("), 2)           # the loop-body and the top-level site
         allocations = [m.start() for m in re.finditer(r"mem_alloc\(grad_tensor\.nbytes\)", text)]
         self.assertEqual(len(allocations), 1, "a gradient buffer may be allocated only inside _upload_gradient")
         method = text.index("def _upload_gradient(")
