@@ -14,7 +14,7 @@ import pycuda.driver as cuda
 from ctypes import c_float, c_int, c_void_p
 from pathlib import Path
 
-from tensorlang import dist, loop_vars, operand_check
+from tensorlang import dist, host_poison, loop_vars, operand_check
 from tensorlang.tensor_lang import TensorLang
 from tensorlang.constants import dtype_numpy, OPTIMIZER_NAMES
 
@@ -828,6 +828,7 @@ class ExecutionMixin:
                 np.save(cache_npy_path, output)
             if self.debug_mode:
                 self.tensorlang.print(type="[COMPILER]", message=f"Result {name} ({op_type}):\n{output}")
+            tensors[name] = host_poison.apply(name, op_type, output)    # a diagnostic; unchanged unless TENSORLANG_POISON_HOST is set
 
     def _materialize_let_tensor(self, node, env, tensors, gpu_allocs, cache_file_dir, cuda):
         name = node["name"]

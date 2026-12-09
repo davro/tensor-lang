@@ -42,7 +42,7 @@ PRESETS = {
         "tensorlang/compiler.py", "tensorlang/execution.py", "tensorlang/autograd.py", "tensorlang/io.py",
         "tensorlang/constants.py", "tensorlang/tensor_lang.py", "tensorlang/fusion.py",
         "tensorlang/kernel_generator.py", "tensorlang/interop.py", "tensorlang/gpu_backward.py",
-        "tensorlang/operand_check.py",
+        "tensorlang/operand_check.py", "tensorlang/host_poison.py",
         "tensorlang.py", "tensorlang/gpu.py",
         "tensorlang/dist.py", "tensorlang/launcher.py", "tensorlang/kernel_cache.py",
         "tensorlang/test_runner.py", "tensorlang/tensor_verifier.py",
