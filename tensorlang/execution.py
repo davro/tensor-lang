@@ -1027,6 +1027,7 @@ class ExecutionMixin:
 
                 self.comp_graph.gradients = {}
                 self.comp_graph.operand_check = operand_check.arm(env, gpu_allocs, self._np_dtype, cuda)
+                self.comp_graph.operand_buffer = operand_check.arm_reuse(env, gpu_allocs, self._np_dtype, cuda)
                 self.comp_graph.backward(loss_name, scale=scale)
                 reached = self.comp_graph.reachable_tensors(loss_name)
 
@@ -1511,6 +1512,7 @@ class ExecutionMixin:
         try:
             self.comp_graph.gradients = {}
             self.comp_graph.operand_check = operand_check.arm(env, gpu_allocs, self._np_dtype, cuda)
+            self.comp_graph.operand_buffer = operand_check.arm_reuse(env, gpu_allocs, self._np_dtype, cuda)
             self.comp_graph.backward(loss_name, scale=scale, active_branch_path=self.comp_graph.active_branch_path)
             reached = self.comp_graph.reachable_tensors(loss_name, self.comp_graph.active_branch_path)
 

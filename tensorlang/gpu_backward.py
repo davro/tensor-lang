@@ -148,8 +148,19 @@ def _too_small(*arrays):
     return max(a.size for a in arrays) < int(os.environ.get(MIN_ENV, "0") or 0)
 
 
-def matmul_backward(a, b, og, device=None):
-    """(grad_a, grad_b) for C = a @ b, or None if this case is not handled. a (..,M,K), b (..,K,N), og (..,M,N)."""
+def _operand(dev, arr, find, owned):
+    ptr = find() if find else None
+    if ptr is None:
+        ptr = dev.upload(arr)
+        owned.append(ptr)
+    return ptr
+
+
+def matmul_backward(a, b, og, device=None, resident=None):
+    """(grad_a, grad_b) for C = a @ b, or None if this case is not handled. a (..,M,K), b (..,K,N), og (..,M,N).
+
+    `resident`, if given, is one callable per forward operand (a, b), returning a device pointer that already holds that
+    operand's row-major bytes, or None to upload it as usual. Such a buffer is only read, and is never freed here."""
     a, b, og = np.asarray(a), np.asarray(b), np.asarray(og)
     if a.dtype != np.float32 or b.dtype != np.float32 or og.dtype not in (np.float32, np.float64):
         return None
@@ -168,7 +179,10 @@ def matmul_backward(a, b, og, device=None):
         return None
     batch = int(np.prod(a.shape[:-2])) if a.ndim == 3 else 1
     a, b, og = (np.ascontiguousarray(x, dtype=np.float32) for x in (a, b, og))
-    pa, pb, pg = dev.upload(a), dev.upload(b), dev.upload(og)
+    find_a, find_b = resident or (None, None)
+    owned = []                                          # what this call allocated, and therefore frees
+    pa, pb = _operand(dev, a, find_a, owned), _operand(dev, b, find_b, owned)
+    pg = dev.upload(og)
     ga = dev.alloc(a.nbytes)
     gb = dev.alloc(b.nbytes)
     try:
@@ -180,11 +194,11 @@ def matmul_backward(a, b, og, device=None):
         _count("matmul")
         return result
     finally:
-        dev.free(pa, pb, pg, ga, gb)
+        dev.free(*owned, pg, ga, gb)
 
 
-def gelu_backward(x, og, device=None):
-    """og * gelu'(x) as float32, or None if not handled."""
+def gelu_backward(x, og, device=None, resident=None):
+    """og * gelu'(x) as float32, or None if not handled. `resident` as for matmul_backward, with one callable (for x)."""
     x, og = np.asarray(x), np.asarray(og)
     if x.dtype != np.float32 or og.dtype not in (np.float32, np.float64) or x.shape != og.shape or x.size == 0:
         return None
@@ -194,7 +208,9 @@ def gelu_backward(x, og, device=None):
     if dev is None:
         return None
     x, og = np.ascontiguousarray(x, dtype=np.float32), np.ascontiguousarray(og, dtype=np.float32)
-    px, pg = dev.upload(x), dev.upload(og)
+    owned = []
+    px = _operand(dev, x, resident[0] if resident else None, owned)
+    pg = dev.upload(og)
     po = dev.alloc(x.nbytes)
     try:
         dev.gelu_backward(px, pg, po, x.size)
@@ -202,4 +218,4 @@ def gelu_backward(x, og, device=None):
         _count("gelu")
         return result
     finally:
-        dev.free(px, pg, po)
+        dev.free(*owned, pg, po)

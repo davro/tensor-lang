@@ -45,6 +45,9 @@ class ComputationGraph:
         # Set by the executor for TENSORLANG_GPU_BACKWARD_CHECK: called as (op, operand name, host array) for each
         # forward operand of a backward call the GPU handled (tensorlang/operand_check.py).
         self.operand_check = None
+        # Set by the executor for TENSORLANG_GPU_BACKWARD_REUSE: called as (op, operand name, host array), returns the
+        # device buffer the GPU backward may read instead of uploading the array, or None.
+        self.operand_buffer = None
 
     def register_tensor(self, name: str, value: np.ndarray, requires_grad: bool = False):
         self.tensors[name] = value
@@ -401,7 +404,11 @@ class ComputationGraph:
         b_val = self.tensors[b]
         og = np.asarray(output_grad)
 
-        gpu = _gpu_backward.matmul_backward(a_val, b_val, og) if _gpu_backward.enabled() else None
+        reuse = {}
+        if self.operand_buffer:
+            reuse["resident"] = (lambda: self.operand_buffer("matmul", a, a_val),
+                                 lambda: self.operand_buffer("matmul", b, b_val))
+        gpu = _gpu_backward.matmul_backward(a_val, b_val, og, **reuse) if _gpu_backward.enabled() else None
         if gpu is not None:
             grad_a, grad_b = gpu
             if self.operand_check:
@@ -437,7 +444,10 @@ class ComputationGraph:
     def _backward_gelu(self, node, output_grad):
         inp = node.inputs[0]
         x = self.tensors[inp]
-        gpu = _gpu_backward.gelu_backward(x, output_grad) if _gpu_backward.enabled() else None
+        reuse = {}
+        if self.operand_buffer:
+            reuse["resident"] = (lambda: self.operand_buffer("gelu", inp, x),)
+        gpu = _gpu_backward.gelu_backward(x, output_grad, **reuse) if _gpu_backward.enabled() else None
         if gpu is not None:
             if self.operand_check:
                 self.operand_check("gelu", inp, x)
