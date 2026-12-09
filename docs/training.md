@@ -73,6 +73,9 @@ These are environment variables; nothing changes unless you set them.
 | Variable | Effect |
 |---|---|
 | `TENSORLANG_GPU_BACKWARD=1` | Runs the `matmul` and `gelu` backward on the GPU. Everything else still runs in NumPy on the CPU. `=2` also prints a usage line at exit. `TENSORLANG_GPU_BACKWARD_MIN=<n>` skips operands smaller than n elements. `TENSORLANG_GPU_BACKWARD_POOL=0` turns off the device-memory pool (on by default; results are identical either way) |
+| `TENSORLANG_GPU_BACKWARD_REUSE=1` | With the GPU backward: `matmul` and `gelu` read their forward operands from the device buffers the forward kernels left, instead of uploading the host arrays. Needs the same dtype and shape; anything else is uploaded. Prints `[OPERAND REUSE]` at exit with how many operands were read from the device. The incoming gradient is still uploaded and the results downloaded |
+| `TENSORLANG_GPU_BACKWARD_CHECK=1` | With the GPU backward: downloads each operand's device buffer at every backward call and compares it byte for byte with the host array; prints `[OPERAND CHECK]` at exit. Slower; results unchanged. With reuse also on, a buffer that does not match is uploaded instead. Where backward first downloads every buffer, a match is automatic, so the evidence is in loop bodies (see `tensorlang/operand_check.py`) |
+| `TENSORLANG_POISON_HOST=list\|all\|a,b` | A diagnostic for `tools/poison_host.py`: replaces the host copy of kernel results with NaN (same shape and dtype) so that a program which reads it changes its results. The saved `--cache-layers` values and the device buffers are untouched |
 | `TENSORLANG_HOST_SYNC=full` | Restores the old behaviour of re-downloading every tensor before each loop's backward pass. The default downloads only what the host does not have. `=check` does the full download and reports any stale host copy at exit |
 
 On a 4-layer GPT (867K parameters, sequence 64, width 128), 20 Adam steps, warm, measured on a GTX 1080 Ti (v0.5.9 plus the
@@ -81,7 +84,7 @@ to 0.83 s. The GPU backward is "stage 1": operands go up and gradients come back
 1.85 s run. Counting the forward results that are copied to the host after every kernel as well, copies come to about 0.5 s, more
 than a quarter of the run. Before the pool, each `matmul` backward allocated and freed five device buffers, about 0.26 ms per call
 (0.17 s per run); the pool reuses them, and the run went from 2.03 s to 1.85 s.
-Gradients agree with a float64 reference to about 1e-6 norm-wise. The backward `matmul` uses a simple tiled kernel, not cuBLAS.
+From v0.5.12 `TENSORLANG_GPU_BACKWARD_REUSE=1` removes the operand uploads: on the d256 micro-GPT (4 layers, sequence 64, GTX 1080 Ti) copies went from 74.7 to 57.5 MB per step and a single-process step from 110.5 to 98.3 ms, with every saved tensor byte-identical (`tools/compare_reuse.py`). It is off by default; the GPU backward itself is opt-in too. Gradients agree with a float64 reference to about 1e-6 norm-wise. The backward `matmul` uses a simple tiled kernel, not cuBLAS.
 
 ### Where does the time go?
 
@@ -153,6 +156,9 @@ Python-side launches, and the backward's NumPy ops and bookkeeping.
 |---|---|
 | `tools/profile_train_step.py` | Where a run spends its time |
 | `tools/profile_backward_ops.py` | Backward time by op type, plus the work `backward()` does outside the nodes |
+| `tools/count_copies.py` | Host-device copies of a run, by size and by call site |
+| `tools/compare_reuse.py` | Runs a program with operand reuse off, off and on, and compares every saved tensor byte for byte |
+| `tools/poison_host.py` | One run per downloaded tensor with its host copy poisoned: which host copies a program never reads (`--repeat N`, `--only a,b`). Use a short program such as `bench_s5.tl` from `tools/ddp_bench.py --keep` |
 | `tools/bench_gpu_backward.py` | One GPU `matmul` backward call split into allocation, copies and kernels |
 | `tools/make_micro_gpt_train.py` | Training-program generator with a float64 reference and a mutation check |
 | `tools/compare_micro_gpt.py` | GPU results against the reference (final weights, or `--grads`) |

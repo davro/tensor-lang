@@ -4,9 +4,9 @@ TensorLang is an open-source, native machine-learning language designed to compi
 
 This project addresses pain points in Python-based ML frameworks by offering a streamlined, hardware-aware alternative for high-performance tensor computations. The compiler is implemented in Python, but the hot path — tensor operations — runs as compiled CUDA kernels.
 
-> **Status:** v0.5.11 released (`load()` indexed by the loop variable, so each step of each worker can read its own batch; a check that the shared overflow flag works in an f16 data-parallel run where only one worker overflows; a vectorised CPU `gelu` backward; absolute program paths; atomic kernel builds). v0.5.10 added data-parallel training across GPUs with `--ddp`, checked against float64 and measured with the gradient exchange included, a device buffer pool and a leaner `backward()` for the GPU backward, and the tools that measured them; v0.5.9 added `softmax_cross_entropy`, an Adam precision fix and the opt-in GPU backward for `matmul` and `gelu`; v0.5.8 added `embedding` and real GPT-2 small, whose logits match a float64 NumPy reference to 1.1e-4. Core suite: 326/326 `.tl` tests passing; 435 Python unit tests.
+> **Status:** v0.5.12 released (the GPU backward can read its `matmul` and `gelu` operands from the device instead of uploading them: at d256, 74.7 to 57.5 MB copied per step and 110.5 to 98.3 ms per step on one GPU, with opt-in tools that check the device buffers and show which host copies are never read; gradients are written as zeros on an overflow, so a hand-written update no longer runs on a stale gradient; the collector preset covers the whole package). v0.5.11 added `load()` indexed by the loop variable, so each step of each worker can read its own batch; a check that the shared overflow flag works in an f16 data-parallel run where only one worker overflows; a vectorised CPU `gelu` backward; absolute program paths; atomic kernel builds. v0.5.10 added data-parallel training across GPUs with `--ddp`, checked against float64 and measured with the gradient exchange included, a device buffer pool and a leaner `backward()` for the GPU backward, and the tools that measured them; v0.5.9 added `softmax_cross_entropy`, an Adam precision fix and the opt-in GPU backward for `matmul` and `gelu`; v0.5.8 added `embedding` and real GPT-2 small, whose logits match a float64 NumPy reference to 1.1e-4. Core suite: 326/326 `.tl` tests passing; 476 Python unit tests.
 > **Hardware validated on:** 2× NVIDIA GTX 1080 Ti (Pascal, sm_61).
-> **Current focus:** v0.5.12 — training that stays on the GPU (gradients and activations resident, no round trip per op, then NCCL), which is what the data-parallel measurements point to for larger models. See [Future Work](#future-work); earlier releases are in [RELEASES.md](RELEASES.md).
+> **Current focus:** v0.5.13 — more of the training step stays on the GPU: weights nothing reads on the host are no longer downloaded, then device versions of the other backward ops, then NCCL. See [Future Work](#future-work); earlier releases are in [RELEASES.md](RELEASES.md).
 
 ---
 
@@ -247,11 +247,13 @@ tensor-lang/
 │   │   └── unary.py          # relu, sigmoid, tanh, gelu, swish
 │   ├── gpu.py                 # GPU detection + CUDA_VISIBLE_DEVICES pinning
 │   ├── gpu_backward.py        # Opt-in GPU backward for matmul and gelu (device buffer pool)
+│   ├── host_poison.py         # TENSORLANG_POISON_HOST: which host copies of kernel results are read (diagnostic)
 │   ├── interop.py             # NumPy zero-copy interop
 │   ├── io.py                  # File I/O helpers
 │   ├── kernel_cache.py        # Shared kernel build and per-rank cache directories (--ddp)
 │   ├── kernel_generator.py    # CUDA kernel generation
 │   ├── launcher.py            # --ddp launcher: one worker per GPU
+│   ├── operand_check.py       # TENSORLANG_GPU_BACKWARD_CHECK / _REUSE: device operands of the GPU backward
 │   ├── tensor_lang.py         # Argument parsing etc.
 │   ├── tensor_verifier.py     # Tensor verification helpers
 │   ├── test_runner.py         # Test discovery and execution
@@ -961,6 +963,7 @@ A failed compile exits with a non-zero status. A Python traceback is printed for
 * `tensorlang/gpu_backward.py` — opt-in GPU backward for `matmul` and `gelu`, with a device buffer pool
 * `tensorlang/dist.py` — data-parallel collectives over host TCP (`all_reduce`, `broadcast`, `all_gather`, `barrier`), gradient averaging, `{rank}` placeholders
 * `tensorlang/launcher.py` — the `--ddp` launcher (one worker per GPU, failure and signal handling)
+* `tensorlang/operand_check.py` — the operand check and operand reuse of the GPU backward; `tensorlang/host_poison.py` — the host-copy diagnostic
 * `tensorlang/kernel_cache.py` — shared kernel build and per-rank cache directories for data-parallel runs
 * `tensorlang/tensor_lang.py` — argument parsing
 * `tensorlang/tensor_verifier.py` — tensor verification helpers
@@ -984,7 +987,7 @@ Current performance characteristics:
 * `TENSORLANG_GPU_BACKWARD_REUSE=1`, with the GPU backward, reads the `matmul` and `gelu` forward operands from the device buffers instead of uploading them. Off by default; with the check also on, a buffer that does not match is uploaded instead. `python3 tools/compare_reuse.py program.tl` compares the results with it off and on
 * `python3 tools/poison_host.py program.tl` finds which kernel results a program ever reads on the host, by poisoning each host copy with NaN in a run of its own (`TENSORLANG_POISON_HOST`, see `tensorlang/host_poison.py`). A diagnostic for deciding which downloads could be skipped; it changes nothing by default
 * Data-parallel (`--ddp`), gradient exchange included: two GTX 1080 Ti do 1.69x, 1.34x and 0.99x the work of one process at 0.47, 3.47 and 13.75 MB of gradients (micro-GPT with Adam; two independent processes reach 1.85x, 1.60x and 1.33x), and 1.57x with the NumPy backward at 3.47 MB (ceiling 1.84x); see [Data-Parallel Training](#data-parallel-training). The launcher gives each worker its share of the CPU's BLAS threads (two NumPy-backward workers took 15.8 s each without it and 4.5 s with it).
-* GPU backward host-device copies (`tools/count_copies.py`): the micro-GPT at d256 copies 76 MB per step between host and GPU in 502 copies, about 47 ms inside the copy calls of a 111 ms step; ordinary (pageable) host memory copies at about 2 GB/s on one GPU and about 1 GB/s each when two copy at once, against 6 GB/s pinned (`tools/pcie_bandwidth.py`, PCIe 2.0 board). Gradients of tensors computed from `with grad` tensors are no longer uploaded on every step (110 of 179 gradient uploads, 8.75 MB; `TENSORLANG_GRAD_UPLOAD=all` restores it), about 4% off a single-process step at d256. The rest is operands and results that round-trip through the host, which stage 2 removes.
+* GPU backward host-device copies (`tools/count_copies.py`): the micro-GPT at d256 copies 76 MB per step between host and GPU in 502 copies, about 47 ms inside the copy calls of a 111 ms step; ordinary (pageable) host memory copies at about 2 GB/s on one GPU and about 1 GB/s each when two copy at once, against 6 GB/s pinned (`tools/pcie_bandwidth.py`, PCIe 2.0 board). Gradients of tensors computed from `with grad` tensors are no longer uploaded on every step (110 of 179 gradient uploads, 8.75 MB; `TENSORLANG_GRAD_UPLOAD=all` restores it), about 4% off a single-process step at d256. The rest is operands and results that round-trip through the host, which stage 2 removes. Since v0.5.12, `TENSORLANG_GPU_BACKWARD_REUSE=1` reads the `matmul` and `gelu` operands from the device: 57.5 MB per step and 39 ms inside the copy calls, and a single-process step of 98.3 ms (range 94.9 to 98.9) against 110.5 ms (106.7 to 117.6), with byte-identical saved tensors; the `--ddp` step goes from 209.1 to 195.3 ms, but the exchange stays near 58 ms, so the work ratio went from 1.06x to 1.01x. What is still copied per step: gradient results down 17.2 MB, gradients up for Adam 13.2, updated weights down 13.2, forward results down 9.1, incoming gradients up 3.8.
 * 4096×4096 matrix multiplication runs, but has not been benchmarked against cuBLAS or PyTorch.
 
 Performance claims should be treated as unverified until baselined on the same hardware.
@@ -1044,9 +1047,11 @@ Layout, the `app.toml` format, requirements and app tests are in [docs/apps.md](
 
 Shipped releases are recorded in [RELEASES.md](RELEASES.md). This section is for work that has not shipped.
 
-### v0.5.12 (planned): training that stays on the GPU
+### v0.5.13 (planned): more of the training step stays on the GPU
 
-* Stage 2 of the GPU backward (gradients and activations resident on the device), then NCCL for data-parallel runs. The measurements say why: two independent processes reach only 1.33x at d256 because every op round-trips through host memory (76 MB per step), and the gradient exchange costs about 4.3 ms per MB on top
+* Skip the download of weights that nothing reads on the host. Measured with `tools/poison_host.py` on the d256 micro-GPT: 26 of 27 weight matrices, about 12.9 MB of the 57.5 MB still copied per step and at most about 8.8 ms of a 98 ms step. Opt-in, with the host copy refreshed wherever something reads it
+* Stage 2 of the GPU backward: device versions of the other backward ops (`layer_norm`, `add`, `mult`, `softmax`, `softmax_cross_entropy`, `embedding`, `transpose`), so that gradients stay on the device, then NCCL for data-parallel runs. The gradient exchange costs about 58 ms of a 195 ms `--ddp` step at d256 and does not shrink with the copying removed so far. The two cards sit behind one host bridge (`nvidia-smi topo -m`: PHB), and NCCL is not installed on the development machine
+* Decide what f16 means on the device (the GPU backward declines operands that are not float32, so f16 runs use the NumPy backward)
 * Explicit collectives in the language (`all_reduce`, `all_gather`)
 
 ### Not yet scheduled
