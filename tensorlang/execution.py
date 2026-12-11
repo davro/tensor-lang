@@ -14,7 +14,7 @@ import pycuda.driver as cuda
 from ctypes import c_float, c_int, c_void_p
 from pathlib import Path
 
-from tensorlang import dist, host_poison, loop_vars, operand_check
+from tensorlang import device_weights, dist, host_poison, loop_vars, operand_check
 from tensorlang.tensor_lang import TensorLang
 from tensorlang.constants import dtype_numpy, OPTIMIZER_NAMES
 
@@ -193,6 +193,15 @@ class ExecutionMixin:
                     )
 
             tensor_name = self._kernel_name_map.get(kernel_func_name, param_name)
+            if (device_weights.enabled() and not self.debug_mode
+                    and tensor_name in env and tensor_name in gpu_allocs):
+                # TENSORLANG_DEVICE_WEIGHTS: no download; the host copy is fetched when something reads its values
+                tensors[tensor_name] = device_weights.DeviceResident.keep(
+                    tensor_name, env[tensor_name]["shape"], self._np_dtype(env, tensor_name),
+                    gpu_allocs[tensor_name], cuda)
+                if self.cache_layers:
+                    self.__dict__.setdefault("_device_weight_cache", set()).add(tensor_name)   # written once, at the end
+                return
             self._save_kernel_result(tensor_name, op_type, env, gpu_allocs, tensors, cache_file_dir, cuda)
             return
 

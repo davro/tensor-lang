@@ -28,7 +28,8 @@ sys.path.insert(0, str(ROOT))
 from tensorlang.kernel_cache import cache_key  # noqa: E402
 
 CANDIDATE = re.compile(r"\[HOST POISON\] candidate (\S+) (\S+) (\d+) (\d+)")
-CLEARED = ("TENSORLANG_GPU_BACKWARD_CHECK", "TENSORLANG_HOST_SYNC", "TENSORLANG_POISON_HOST")
+# TENSORLANG_DEVICE_WEIGHTS skips the download that poisoning acts on, so with it every weight would look unread
+CLEARED = ("TENSORLANG_GPU_BACKWARD_CHECK", "TENSORLANG_HOST_SYNC", "TENSORLANG_POISON_HOST", "TENSORLANG_DEVICE_WEIGHTS")
 
 
 def run_once(root, program, poison, run):

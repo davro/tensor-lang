@@ -9,12 +9,14 @@ be in the source.
     python3 -m unittest discover -s tests/python -v
 """
 import math
+import os
 import re
 import socket
 import sys
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -23,6 +25,23 @@ sys.path.insert(0, str(ROOT))
 
 from tensorlang import dist  # noqa: E402
 from tensorlang.autograd import ComputationGraph  # noqa: E402
+
+# The ranks run as threads with the real autograd. A GPU backward switch exported in the shell would send them to pycuda,
+# whose context belongs to one thread ("no currently active context"), so the module runs with those switches cleared.
+SWITCHES = ("TENSORLANG_GPU_BACKWARD", "TENSORLANG_GPU_BACKWARD_REUSE", "TENSORLANG_GPU_BACKWARD_CHECK",
+            "TENSORLANG_DEVICE_WEIGHTS")
+_environ = mock.patch.dict(os.environ)
+
+
+def setUpModule():
+    _environ.start()
+    for key in SWITCHES:
+        os.environ.pop(key, None)
+
+
+def tearDownModule():
+    _environ.stop()
+
 
 D, H = 6, 8
 PARAMS = ("w1", "b1", "w2")

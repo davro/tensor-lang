@@ -9,6 +9,7 @@ import numpy as np
 
 from tensorlang import gpu_backward as _gpu_backward
 from tensorlang import special as _special
+from tensorlang.device_weights import zeros_for
 from tensorlang.tensor_lang import TensorLang
 
 
@@ -53,7 +54,7 @@ class ComputationGraph:
         self.tensors[name] = value
         if requires_grad:
             self.requires_grad.add(name)
-            self.gradients[name] = np.zeros_like(value)
+            self.gradients[name] = zeros_for(value)
 
     def add_operation(self, op_type: str, output_name: str, inputs: list[str],
                      metadata: dict | None = None):
@@ -67,7 +68,7 @@ class ComputationGraph:
             if name in self.gradients:
                 self.gradients[name] = np.zeros_like(self.gradients[name])
             else:
-                self.gradients[name] = np.zeros_like(self.tensors[name])
+                self.gradients[name] = zeros_for(self.tensors[name])
 
 
     def reachable_tensors(self, loss_name: str, active_branch_path=None) -> set:
@@ -137,7 +138,7 @@ class ComputationGraph:
                     # same shape, dtype and (C) layout as np.zeros_like gives here, without its per-call overhead
                     self.gradients[tensor_name] = np.zeros(t.shape, dtype=grad_dtype)
                 else:
-                    self.gradients[tensor_name] = np.zeros_like(t, dtype=grad_dtype)
+                    self.gradients[tensor_name] = zeros_for(t, dtype=grad_dtype)
                 if self.debug_mode:
                     self.tensorlang.print(message=f"[AUTOGRAD] Initialized gradient for '{tensor_name}' to zero")
 
@@ -308,7 +309,7 @@ class ComputationGraph:
                 return
             t = self.tensors[tensor_name]
             dtype = np.float32 if (np.issubdtype(t.dtype, np.floating) and t.dtype == np.float16) else t.dtype
-            self.gradients[tensor_name] = np.zeros_like(t, dtype=dtype)
+            self.gradients[tensor_name] = zeros_for(t, dtype=dtype)
 
         input_shape = self.tensors[tensor_name].shape
         grad_shape = np.asarray(grad).shape
@@ -615,7 +616,7 @@ class ComputationGraph:
             og_exp = og
 
         indices = np.argmax(x, axis=ax)
-        grad = np.zeros_like(x, dtype=np.float32)
+        grad = zeros_for(x, dtype=np.float32)
         np.put_along_axis(grad, np.expand_dims(indices, ax), og_exp, axis=ax)
         self._accumulate_grad(inp, grad)
 
@@ -635,7 +636,7 @@ class ComputationGraph:
             og_exp = og
 
         indices = np.argmin(x, axis=ax)
-        grad = np.zeros_like(x, dtype=np.float32)
+        grad = zeros_for(x, dtype=np.float32)
         np.put_along_axis(grad, np.expand_dims(indices, ax), og_exp, axis=ax)
         self._accumulate_grad(inp, grad)
 
@@ -725,7 +726,7 @@ class ComputationGraph:
         if not isinstance(slices, tuple):
             slices = (slices,)
 
-        grad = np.zeros_like(x, dtype=np.result_type(x.dtype, np.float32))
+        grad = zeros_for(x, dtype=np.result_type(x.dtype, np.float32))
         try:
             grad[slices] = og
         except ValueError:
@@ -907,7 +908,7 @@ class ComputationGraph:
 
         if target_val.shape != pred_val.shape:
             num_classes = pred_val.shape[-1]
-            one_hot = np.zeros_like(pred_val)
+            one_hot = zeros_for(pred_val)
             flat_pred_shape = (-1, num_classes)
             flat_target = target_val.reshape(-1)
             flat_one_hot = one_hot.reshape(-1, num_classes)

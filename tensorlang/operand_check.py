@@ -18,11 +18,12 @@ import os
 
 import numpy as np
 
-from tensorlang import gpu_backward
+from tensorlang import device_weights, gpu_backward
 
 ENV = "TENSORLANG_GPU_BACKWARD_CHECK"
 TAG = "[OPERAND CHECK]"
-OUTCOMES = ("match", "differ", "no device buffer", "other layout", "read failed")
+OUTCOMES = ("match", "differ", "no device buffer", "other layout", "read failed", "no host copy")
+# "no host copy": a TENSORLANG_DEVICE_WEIGHTS placeholder; there are no host bytes to compare, and the buffer is the source
 
 COUNTS = {}                     # (outcome, op, tensor name) -> times
 _registered = False
@@ -46,6 +47,8 @@ def compare(name, host, env, gpu_allocs, np_dtype, cuda):
     """The outcome (one of OUTCOMES) for the operand `name`, whose host array is `host`."""
     if name not in gpu_allocs or name not in env:
         return "no device buffer"
+    if device_weights.is_resident(host):
+        return "no host copy"
     host = np.ascontiguousarray(host)
     dtype = np_dtype(env, name)
     size = int(np.prod([int(d) for d in env[name]["shape"]]))
@@ -85,8 +88,11 @@ def report():
         why = ("no matmul or gelu backward ran on the GPU" if gpu_backward.enabled()
                else f"the GPU backward is off (set {gpu_backward.ENV}=1)")
         lines.append(f"{TAG}   nothing was checked: {why}")
+    if total["no host copy"]:
+        lines.append(f"{TAG}   {total['no host copy']} operands had no host copy to compare "
+                     f"({device_weights.ENV} kept them on the device): not checked, not a match")
     for (outcome, op, name), n in sorted(COUNTS.items()):
-        if outcome != "match":
+        if outcome not in ("match", "no host copy"):
             lines.append(f"{TAG}   {outcome}: {op} operand '{name}' ({n} times)")
     return "\n".join(lines)
 
@@ -111,7 +117,7 @@ def arm_reuse(env, gpu_allocs, np_dtype, cuda):
                   and np_dtype(env, name) == host.dtype
                   and tuple(int(d) for d in env[name]["shape"]) == host.shape)
         if usable and enabled():
-            usable = compare(name, host, env, gpu_allocs, np_dtype, cuda) == "match"
+            usable = compare(name, host, env, gpu_allocs, np_dtype, cuda) in ("match", "no host copy")
         REUSE[(usable, op, name)] = REUSE.get((usable, op, name), 0) + 1
         return gpu_allocs[name] if usable else None
 

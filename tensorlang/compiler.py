@@ -28,6 +28,7 @@ from tensorlang.codegen import CodegenMixin
 from tensorlang.constants import (OPTIMIZER_NAMES, dtype_numpy, promote_dtype,
                                  DEFAULT_LOSS_SCALE_FP32, DEFAULT_LOSS_SCALE_FP16)
 
+from tensorlang import device_weights
 from tensorlang.dist import DistError, env_info
 from tensorlang.execution import ExecutionMixin, TensorLangRuntimeError
 from tensorlang.fusion import fuse_elementwise_chains
@@ -279,6 +280,7 @@ class TensorCompiler(CodegenMixin, ExecutionMixin, IOMixin, InteropMixin):
 
                 tensors = {}
                 gpu_allocs = {}
+                self._device_weight_cache = set()       # --cache-layers files of updates kept on the device
                 self.tensors = tensors
                 self.gpu_allocs = gpu_allocs
                 self.tensors = tensors
@@ -1057,6 +1059,10 @@ class TensorCompiler(CodegenMixin, ExecutionMixin, IOMixin, InteropMixin):
                             for node in ast:
                                 if node.get("type") == "save":
                                     self._execute_save_statement(node, tensors, gpu_allocs, env, cache_file_dir, cuda)
+
+                        # TENSORLANG_DEVICE_WEIGHTS: values that were left on the device are read before it is freed
+                        device_weights.resolve_all(tensors, cache_file_dir if self.cache_layers else None,
+                                                   getattr(self, "_device_weight_cache", ()))
 
                         freed_ptrs = set()
                         for name, alloc in gpu_allocs.items():

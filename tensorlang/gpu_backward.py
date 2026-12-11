@@ -18,6 +18,8 @@ import atexit
 import os
 import numpy as np
 
+from tensorlang import device_weights
+
 ENV = "TENSORLANG_GPU_BACKWARD"
 MIN_ENV = "TENSORLANG_GPU_BACKWARD_MIN"
 POOL_ENV = "TENSORLANG_GPU_BACKWARD_POOL"
@@ -148,10 +150,15 @@ def _too_small(*arrays):
     return max(a.size for a in arrays) < int(os.environ.get(MIN_ENV, "0") or 0)
 
 
+def _host(x):
+    """x as an ndarray, except a TENSORLANG_DEVICE_WEIGHTS placeholder, kept so that a resident operand is not downloaded."""
+    return x if device_weights.is_resident(x) else np.asarray(x)
+
+
 def _operand(dev, arr, find, owned):
     ptr = find() if find else None
     if ptr is None:
-        ptr = dev.upload(arr)
+        ptr = dev.upload(np.ascontiguousarray(arr, dtype=np.float32))     # a placeholder is downloaded here, if at all
         owned.append(ptr)
     return ptr
 
@@ -161,7 +168,7 @@ def matmul_backward(a, b, og, device=None, resident=None):
 
     `resident`, if given, is one callable per forward operand (a, b), returning a device pointer that already holds that
     operand's row-major bytes, or None to upload it as usual. Such a buffer is only read, and is never freed here."""
-    a, b, og = np.asarray(a), np.asarray(b), np.asarray(og)
+    a, b, og = _host(a), _host(b), np.asarray(og)
     if a.dtype != np.float32 or b.dtype != np.float32 or og.dtype not in (np.float32, np.float64):
         return None
     if a.ndim != b.ndim or a.ndim != og.ndim or a.ndim not in (2, 3):
@@ -178,7 +185,7 @@ def matmul_backward(a, b, og, device=None, resident=None):
     if dev is None:
         return None
     batch = int(np.prod(a.shape[:-2])) if a.ndim == 3 else 1
-    a, b, og = (np.ascontiguousarray(x, dtype=np.float32) for x in (a, b, og))
+    og = np.ascontiguousarray(og, dtype=np.float32)    # a and b are float32 (checked above); _operand makes them contiguous
     find_a, find_b = resident or (None, None)
     owned = []                                          # what this call allocated, and therefore frees
     pa, pb = _operand(dev, a, find_a, owned), _operand(dev, b, find_b, owned)
@@ -199,7 +206,7 @@ def matmul_backward(a, b, og, device=None, resident=None):
 
 def gelu_backward(x, og, device=None, resident=None):
     """og * gelu'(x) as float32, or None if not handled. `resident` as for matmul_backward, with one callable (for x)."""
-    x, og = np.asarray(x), np.asarray(og)
+    x, og = _host(x), np.asarray(og)
     if x.dtype != np.float32 or og.dtype not in (np.float32, np.float64) or x.shape != og.shape or x.size == 0:
         return None
     if _too_small(x):
@@ -207,7 +214,7 @@ def gelu_backward(x, og, device=None, resident=None):
     dev = device or _get_device()
     if dev is None:
         return None
-    x, og = np.ascontiguousarray(x, dtype=np.float32), np.ascontiguousarray(og, dtype=np.float32)
+    og = np.ascontiguousarray(og, dtype=np.float32)
     owned = []
     px = _operand(dev, x, resident[0] if resident else None, owned)
     pg = dev.upload(og)
