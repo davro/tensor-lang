@@ -9,6 +9,13 @@ backward() does outside the nodes: the zero-filled gradient for every tensor in 
 before each node and the overflow scan at the end), np.isfinite, and what is left (the loop itself and the `output_grad == 0`
 comparison, or its `.any()` replacement, made before each node).
 
+The last block splits that outside time by phase, from timestamps taken around the node calls: before the first node that ran (the
+set of tensors, the gradient zeros, the loss gradient), between nodes (the zero-skip test, the branch checks, the loop), and after
+the last node that ran (the overflow scan, `np.isfinite` and `.all()` together). Skipped nodes are not timed as nodes, so those
+at the very start or end of the reversed order fall into the first or last phase. The zero-skip `.any()` is also replayed on the final gradients after
+each timed pass, outside the pass total: a node that runs has a non-zero gradient, so its `.any()` stops at the first non-zero
+element, and the full scans happen on the all-zero gradients of the nodes that are skipped, which the node timer never sees.
+
 Nothing in the repo is edited: the timers are patched in for this process only. The first --skip backward passes (default 1) are
 left out, because the first call of the GPU backward builds the device and its kernels once. Run from anywhere; the program path is
 resolved before the tool changes to the repo root, which tensorlang.lark needs; it must be inside the repo, because the compiler
@@ -58,7 +65,9 @@ def main():
     stats = defaultdict(lambda: [0, 0.0, 0])        # op type -> [calls, seconds, gradient elements]
     outside = defaultdict(lambda: [0, 0.0])         # label -> [calls, seconds]
     state = {"passes": 0, "collecting": False, "in_backward": False, "depth": 0,
-             "backward_s": 0.0, "skipped_s": 0.0, "nodes": 0}
+             "backward_s": 0.0, "skipped_s": 0.0, "nodes": 0,
+             "t0": 0.0, "last_end": None, "pre_s": 0.0, "between_s": 0.0, "post_s": 0.0,
+             "graph_nodes": 0, "any_s": 0.0, "any_calls": 0, "any_zero": 0}
 
     orig_node = G._backward_node
     orig_backward = G.backward
@@ -66,6 +75,12 @@ def main():
     def timed_node(self, node):
         if not state["collecting"]:
             return orig_node(self, node)
+        arrived = time.perf_counter()
+        if state["depth"] == 0:
+            if state["last_end"] is None:
+                state["pre_s"] += arrived - state["t0"]
+            else:
+                state["between_s"] += arrived - state["last_end"]
         grad = self.gradients.get(node.output_name)
         elems = getattr(grad, "size", 0)
         state["depth"] += 1
@@ -80,18 +95,38 @@ def main():
             s[1] += dt
             s[2] += elems
             state["nodes"] += 1
+            if state["depth"] == 0:
+                state["last_end"] = time.perf_counter()
 
     def timed_backward(self, *args, **kwargs):
         state["passes"] += 1
         state["collecting"] = state["passes"] > a.skip
         state["in_backward"] = True
-        t0 = time.perf_counter()
+        state["last_end"] = None
+        t0 = state["t0"] = time.perf_counter()
         try:
             return orig_backward(self, *args, **kwargs)
         finally:
-            dt = time.perf_counter() - t0
+            end = time.perf_counter()
+            dt = end - t0
             state["in_backward"] = False
             state["backward_s" if state["collecting"] else "skipped_s"] += dt
+            if state["collecting"]:
+                if state["last_end"] is None:
+                    state["pre_s"] += dt                      # no node ran: everything was before the loop
+                else:
+                    state["post_s"] += end - state["last_end"]
+                state["graph_nodes"] += len(self.nodes)
+                # the zero-skip test of the loop, again, on the final gradients (they do not change after their node is reached)
+                t1 = time.perf_counter()
+                for node in reversed(self.nodes):
+                    g = self.gradients.get(node.output_name)
+                    if g is None:
+                        continue
+                    state["any_calls"] += 1
+                    if not real_np.asarray(g).any():
+                        state["any_zero"] += 1
+                state["any_s"] += time.perf_counter() - t1
 
     def timed_np(fn, label):
         def wrapper(*args, **kwargs):
@@ -189,6 +224,27 @@ def main():
         print(f"    {text:<42}{calls:>7}{secs:>9.3f}{secs / total:>8.1%}")
     print(f"    {'the rest (loop, zero-skip test, `.any()`, ...)':<42}{'':>7}{other:>9.3f}{other / total:>8.1%}")
     print("  (compare the 'total, outside the nodes' line between runs: the rows below it depend on which numpy calls the code uses)")
+
+    outside_s = total - in_nodes
+    placed = state["pre_s"] + state["between_s"] + state["post_s"]
+    ms = lambda secs: secs / measured * 1e3                    # noqa: E731
+    run_nodes = state["nodes"]
+    graph_nodes = state["graph_nodes"]
+    print("\noutside the nodes, by phase (ms per pass):")
+    print(f"  graph nodes per pass {graph_nodes / measured:.0f}, run {run_nodes / measured:.0f}, "
+          f"skipped {(graph_nodes - run_nodes) / measured:.0f} (zero gradient or inactive branch)")
+    print(f"  {'before the first node that ran (tensor set, zeros, loss gradient)':<68}{ms(state['pre_s']):>7.2f}"
+          f"{state['pre_s'] / outside_s:>8.1%}")
+    print(f"  {'between nodes (zero-skip test, branch checks, the loop)':<68}{ms(state['between_s']):>7.2f}"
+          f"{state['between_s'] / outside_s:>8.1%}")
+    print(f"  {'after the last node that ran (overflow scan: np.isfinite, .all())':<68}{ms(state['post_s']):>7.2f}"
+          f"{state['post_s'] / outside_s:>8.1%}")
+    print(f"  {'timer overhead not placed above':<68}{ms(outside_s - placed):>7.2f}{(outside_s - placed) / outside_s:>8.1%}")
+    print(f"  {'outside the nodes, total':<68}{ms(outside_s):>7.2f}")
+    print(f"  the zero-skip `.any()`, replayed after each pass on the final gradients ({state['any_calls'] // measured} calls per pass, "
+          f"{state['any_zero'] // measured} on all-zero gradients): {ms(state['any_s']):.2f} ms per pass")
+    print("  (the replay runs on warmer caches than the real test did, and is not part of any figure above; "
+          "it is a share of 'between nodes', not an extra)")
     return 0
 
 
