@@ -1,0 +1,265 @@
+"""TENSORLANG_DEVICE_GRADIENTS (v0.5.14): the `add` node's gradient and its bookkeeping stay on the device.
+
+The device is a NumPy stand-in that counts the gradient downloads; the autograd and both backward sites of the executor are
+the real ones. Results must be byte for byte those of the host path. No GPU is used, so the kernels are not tested here:
+tools/compare_reuse.py --switch device-gradients does that.
+
+    python3 -m unittest discover -s tests/python -v
+"""
+import os
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from tensorlang import device_gradients as dg, device_weights  # noqa: E402
+from tensorlang.autograd import ComputationGraph  # noqa: E402
+from test_loop_load import executor_module, make_harness  # noqa: E402
+
+F32 = np.float32
+
+
+class Buffer:
+    def __init__(self, nbytes):
+        self.data = np.full(nbytes // 4, np.nan, F32)
+
+
+class Cuda:
+    def __init__(self):
+        self.downloads = []
+
+    def memcpy_dtoh(self, host, buf):
+        self.downloads.append(host.size)
+        host[...] = buf.data[:host.size].reshape(host.shape)
+
+
+class Device:
+    def __init__(self):
+        self.cuda, self.writes, self.flags = Cuda(), [], 0
+
+    def alloc(self, nbytes):
+        return Buffer(nbytes)
+
+    def upload(self, arr):
+        buf = Buffer(arr.nbytes)
+        buf.data[:] = arr.reshape(-1)
+        return buf
+
+    def _write(self, out, values):
+        self.writes.append(out)
+        out.data[:] = values
+
+    def grad_plus_zero(self, a, out, n):
+        self._write(out, a.data[:n] + F32(0))
+
+    def grad_add(self, a, b, out, n):
+        self._write(out, a.data[:n] + b.data[:n])
+
+    def grad_nonzero(self):
+        pass
+
+    def grad_not_finite(self):
+        pass
+
+    def grad_flag(self, kernel, buffers):
+        self.flags += 1
+        test = (lambda x: x != 0) if kernel == self.grad_nonzero else (lambda x: ~np.isfinite(x))
+        return any(bool(test(b.data[:n]).any()) for b, n in buffers)
+
+
+def switches(on):
+    return mock.patch.dict(os.environ, {"TENSORLANG_GPU_BACKWARD": "1", dg.ENV: "1" if on else "0",
+                                        "TENSORLANG_GPU_BACKWARD_REUSE": "0"})
+
+
+def run_graph(on, nodes, values, leaves, scale=1.0, loss="loss"):
+    """backward() over `nodes` [(op, out, inputs)] on `values`. Returns (graph, device)."""
+    device = Device()
+    with switches(on), mock.patch("tensorlang.gpu_backward.matmul_backward", return_value=None):
+        graph = ComputationGraph()
+        graph.grad_device = device
+        for op, out, inputs in nodes:
+            graph.add_operation(op, out, list(inputs), {})
+        for name, value in values.items():
+            graph.register_tensor(name, value, name in leaves)
+        with np.errstate(all="ignore"):
+            graph.backward(loss, scale=scale)
+    return graph, device
+
+
+def chain(a, b, c):
+    """s = a + b, t = s + c, loss = mse(t, 0): two add nodes, the second one feeding the first."""
+    s = a + b
+    t = s + c
+    values = {"a": a, "b": b, "c": c, "s": s, "t": t, "zero": np.zeros_like(t), "loss": np.asarray(np.mean(t ** 2), F32)}
+    return [("add", "s", ("a", "b")), ("add", "t", ("s", "c")), ("mse_loss", "loss", ("t", "zero"))], values
+
+
+def bytes_of(gradients):
+    return {n: np.asarray(g).tobytes() for n, g in gradients.items()}
+
+
+class AutogradTests(unittest.TestCase):
+    def setUp(self):
+        dg.reset()
+        rng = np.random.default_rng(0)
+        self.abc = [rng.standard_normal((3, 4)).astype(F32) for _ in range(3)]
+
+    def test_a_chain_of_adds_stays_on_the_device_and_matches_the_host_byte_for_byte(self):
+        nodes, values = chain(*self.abc)
+        host, _ = run_graph(False, nodes, values, {"a", "b", "c"})
+        graph, device = run_graph(True, nodes, values, {"a", "b", "c"})
+        self.assertEqual(device.cuda.downloads, [])                 # nothing read a gradient
+        self.assertEqual([n for n in "abcs" if dg.is_gradient(graph.gradients[n])], list("abcs"))
+        self.assertEqual(bytes_of(graph.gradients), bytes_of(host.gradients))
+        self.assertFalse(graph.overflow_detected)
+        self.assertEqual(dg.STATS["add"], 2)
+
+    def test_the_two_inputs_of_an_add_share_one_buffer(self):
+        nodes, values = chain(*self.abc)
+        graph, device = run_graph(True, nodes, values, {"a", "b", "c"})
+        self.assertIs(graph.gradients["a"].device_buffer, graph.gradients["b"].device_buffer)
+        self.assertEqual(len(device.writes), 2)
+
+    def test_two_device_contributions_are_summed_into_a_new_buffer(self):
+        a, b, _ = self.abc
+        s, t = a + b, a + b
+        u = s + t
+        values = {"a": a, "b": b, "s": s, "t": t, "u": u, "zero": np.zeros_like(u),
+                  "loss": np.asarray(np.mean(u ** 2), F32)}
+        nodes = [("add", "s", ("a", "b")), ("add", "t", ("a", "b")), ("add", "u", ("s", "t")),
+                 ("mse_loss", "loss", ("u", "zero"))]
+        host, _ = run_graph(False, nodes, values, {"a", "b"})
+        graph, device = run_graph(True, nodes, values, {"a", "b"})
+        self.assertEqual(device.cuda.downloads, [])
+        self.assertEqual(bytes_of(graph.gradients), bytes_of(host.gradients))
+        self.assertEqual(len({id(w) for w in device.writes}), len(device.writes))   # no buffer written twice
+
+    def test_negative_zero_becomes_positive_zero_as_in_a_zero_filled_gradient(self):
+        out = dg.contribution(Device(), "s", np.array([-0.0, 1.0], F32))
+        self.assertEqual(np.signbit(np.asarray(out)).tolist(), [False, False])
+
+    def test_a_broadcast_input_takes_the_host_path(self):
+        a, bias = self.abc[0], np.ones(4, F32)
+        s = a + bias
+        values = {"a": a, "bias": bias, "s": s, "zero": np.zeros_like(s), "loss": np.asarray(np.mean(s ** 2), F32)}
+        nodes = [("add", "s", ("a", "bias")), ("mse_loss", "loss", ("s", "zero"))]
+        host, _ = run_graph(False, nodes, values, {"a", "bias"})
+        graph, device = run_graph(True, nodes, values, {"a", "bias"})
+        self.assertEqual(device.cuda.downloads, [12])               # once, to be summed over the rows
+        self.assertFalse(dg.is_gradient(graph.gradients["bias"]))
+        self.assertEqual(bytes_of(graph.gradients), bytes_of(host.gradients))
+
+    def test_the_zero_skip_test_of_a_device_gradient_is_a_flag_with_numpys_answer(self):
+        device = Device()
+        for values in ([0.0, 0.0], [-0.0, 0.0], [0.0, 1e-45], [0.0, np.nan], [np.inf, 0.0]):
+            with self.subTest(values=values):
+                array = np.array(values, F32)
+                grad = dg.contribution(device, "g", array)
+                self.assertEqual(dg.any_nonzero(device, grad), bool(array.any()))
+        self.assertEqual(device.cuda.downloads, [])
+
+    def test_backward_asks_the_device_before_running_a_node_with_a_device_gradient(self):
+        nodes, values = chain(*self.abc)
+        _, device = run_graph(True, nodes, values, {"a", "b", "c"})
+        self.assertEqual(device.flags, 2)               # the zero-skip test of s, then one flag for the whole overflow scan
+
+    def test_an_overflow_in_a_device_gradient_is_seen(self):
+        for bad in (np.inf, np.nan):
+            with self.subTest(bad=bad):
+                a, b, c = [x.copy() for x in self.abc]
+                c[0, 0] = bad
+                nodes, values = chain(a, b, c)
+                graph, _ = run_graph(True, nodes, values, {"a", "b", "c"})
+                self.assertTrue(graph.overflow_detected)
+
+    def test_without_the_gpu_backward_the_switch_does_nothing(self):
+        nodes, values = chain(*self.abc)
+        with mock.patch.dict(os.environ, {dg.ENV: "1", "TENSORLANG_GPU_BACKWARD": "0"}):
+            graph = ComputationGraph()
+            graph.grad_device = Device()
+            self.assertIsNone(graph._gradient_device())
+
+
+class ExecutorTests(unittest.TestCase):
+    """w_grad of loss = mse(x @ w + bias, 0) with a full-sized bias: written from an add node's device gradient."""
+
+    def run_site(self, site, on, x_value=1.0):
+        device = Device()
+        gpu = {"bias_grad": np.zeros((2, 1), F32)}
+        cuda = mock.MagicMock()
+        cuda.memcpy_htod.side_effect = lambda name, arr: gpu.__setitem__(name, np.array(arr))
+        cuda.memcpy_dtod.side_effect = lambda name, buf, nbytes: gpu.__setitem__(
+            name, buf.data[:nbytes // 4].reshape(2, 1).copy())
+        with switches(on), executor_module() as execution:
+            h = make_harness(execution)
+            graph = h.comp_graph = ComputationGraph()
+            graph.grad_device = device
+            graph.add_operation("matmul", "y", ["x", "w"], {})
+            graph.add_operation("add", "z", ["y", "bias"], {})
+            graph.add_operation("mse_loss", "loss", ["z", "target"], {})
+            h.requires_grad_tensors = {"bias"}
+            h._current_scale, h.dynamic_loss_scale = 1.0, False
+            x, w, bias = np.full((2, 2), x_value, F32), np.ones((2, 1), F32), np.ones((2, 1), F32)
+            with np.errstate(all="ignore"):
+                z = x @ w + bias
+                tensors = {"x": x, "w": w, "bias": bias, "y": x @ w, "z": z, "target": np.zeros((2, 1), F32),
+                           "loss": np.asarray(np.mean(z ** 2), F32)}
+                backward = {"type": "backward", "loss_tensor": "loss"}
+                node = {"iterations": 1, "body": [backward], "_kernels": [], "_flat_items": [(None, backward)]}
+                if site == "loop":
+                    h._execute_for_loop(node, [], {}, None, {"bias_grad": "bias_grad"}, {}, tensors, Path("."), cuda)
+                else:
+                    h._execute_backward_pass("loss", tensors, {"bias_grad": "bias_grad"}, {}, Path("."), cuda)
+        return tensors["bias_grad"], gpu["bias_grad"], device, cuda
+
+    def test_the_gradient_buffer_is_filled_on_the_device(self):
+        for site in ("loop", "top"):
+            with self.subTest(site=site):
+                host_value, host_gpu, _, _ = self.run_site(site, False)
+                value, gpu, device, cuda = self.run_site(site, True)
+                self.assertTrue(dg.is_gradient(value))
+                self.assertEqual(cuda.memcpy_dtod.call_count, 1)
+                self.assertEqual(cuda.memcpy_htod.call_count, 0)
+                self.assertEqual(device.cuda.downloads, [2])      # once: matmul reads y's gradient, the same buffer
+                self.assertEqual(gpu.tobytes(), host_gpu.tobytes())
+                self.assertEqual(np.asarray(value).tobytes(), np.asarray(host_value).tobytes())
+
+    def test_an_overflow_writes_zeros_without_a_download(self):
+        for site in ("loop", "top"):
+            with self.subTest(site=site):
+                value, gpu, device, cuda = self.run_site(site, True, x_value=np.inf)
+                np.testing.assert_array_equal(value, np.zeros((2, 1)))
+                np.testing.assert_array_equal(gpu, np.zeros((2, 1)))
+                self.assertEqual(cuda.memcpy_dtod.call_count, 0)
+                self.assertEqual(device.cuda.downloads, [2])      # matmul's read, nothing for writing the zeros
+
+    def test_writing_zeros_over_a_gradient_nothing_has_read_downloads_nothing(self):
+        device = Device()
+        with executor_module() as execution:
+            h = make_harness(execution)
+            graph = h.comp_graph = ComputationGraph()
+            graph.requires_grad = {"w"}
+            graph.gradients = {"w": dg.contribution(device, "w", np.ones(2, F32))}
+            tensors = {}
+            h._write_gradients({"w"}, 1.0, True, tensors, {}, {}, mock.MagicMock())
+        np.testing.assert_array_equal(tensors["w_grad"], [0.0, 0.0])
+        self.assertEqual(device.cuda.downloads, [])
+
+    def test_release_and_resolve_leave_plain_arrays(self):
+        value, _, device, _ = self.run_site("top", True)
+        tensors, gradients = {"bias_grad": value}, {"bias": value}
+        device_weights.resolve_all(tensors)
+        dg.release(gradients)
+        self.assertIs(type(tensors["bias_grad"]), np.ndarray)
+        self.assertIs(type(gradients["bias"]), np.ndarray)
+
+
+if __name__ == "__main__":
+    unittest.main()

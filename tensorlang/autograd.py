@@ -7,6 +7,7 @@ File: tensorlang/autograd.py
 
 import numpy as np
 
+from tensorlang import device_gradients as _device_gradients
 from tensorlang import gpu_backward as _gpu_backward
 from tensorlang import special as _special
 from tensorlang.device_weights import zeros_for
@@ -49,6 +50,16 @@ class ComputationGraph:
         # Set by the executor for TENSORLANG_GPU_BACKWARD_REUSE: called as (op, operand name, host array), returns the
         # device buffer the GPU backward may read instead of uploading the array, or None.
         self.operand_buffer = None
+        # TENSORLANG_DEVICE_GRADIENTS: tests put a NumPy stand-in here; None means gpu_backward's device
+        self.grad_device = None
+        # gradients that backward() zero-filled and nothing has been added to: a device contribution replaces them
+        self._untouched: set[str] = set()
+
+    def _gradient_device(self):
+        """The device for gradients that stay there, or None to keep them on the host."""
+        if not _device_gradients.enabled() or not _gpu_backward.enabled() or self.debug_mode:
+            return None
+        return self.grad_device or _gpu_backward._get_device()
 
     def register_tensor(self, name: str, value: np.ndarray, requires_grad: bool = False, init_gradient: bool = True):
         """`init_gradient=False` is for a caller that empties `gradients` before its backward pass (the executor does):
@@ -69,7 +80,7 @@ class ComputationGraph:
     def zero_grad(self):
         for name in self.requires_grad:
             if name in self.gradients:
-                self.gradients[name] = np.zeros_like(self.gradients[name])
+                self.gradients[name] = zeros_for(self.gradients[name])
             else:
                 self.gradients[name] = zeros_for(self.tensors[name])
 
@@ -146,6 +157,8 @@ class ComputationGraph:
                     self.tensorlang.print(message=f"[AUTOGRAD] Initialized gradient for '{tensor_name}' to zero")
 
         self.gradients[loss_name] = np.ones_like(loss_tensor, dtype=grad_dtype) * scale
+        self._untouched = tensors_needing_gradients - {loss_name}
+        device = self._gradient_device()
 
         if self.debug_mode:
             self.tensorlang.print(message=f"[AUTOGRAD] Set loss gradient to {scale}")
@@ -169,7 +182,11 @@ class ComputationGraph:
 
             output_grad = self.gradients[node.output_name]
 
-            if not np.asarray(output_grad).any():     # same as np.all(output_grad == 0), without the temporary (NaN counts as non-zero in both)
+            if _device_gradients.is_gradient(output_grad):
+                nonzero = _device_gradients.any_nonzero(device, output_grad)
+            else:
+                nonzero = np.asarray(output_grad).any()  # same as np.all(output_grad == 0), without the temporary (NaN counts as non-zero in both)
+            if not nonzero:
                 if self.debug_mode:
                     self.tensorlang.print(message=f"[AUTOGRAD] -> Skipping {node.output_name} - zero gradient")
                 continue
@@ -178,8 +195,12 @@ class ComputationGraph:
 
         # Check for overflow (inf/nan in any gradient)
         self.overflow_detected = False
+        on_device = []
         for name in self.gradients:
             grad = self.gradients[name]
+            if _device_gradients.is_gradient(grad):
+                on_device.append(grad)
+                continue
             if not np.isfinite(grad).all():
                 self.overflow_detected = True
                 if self.debug_mode:
@@ -187,6 +208,8 @@ class ComputationGraph:
                         message=f"[AUTOGRAD] Overflow detected in gradient '{name}'"
                     )
                 break
+        if on_device and not self.overflow_detected:
+            self.overflow_detected = not _device_gradients.all_finite(device, on_device)
 
         if self.debug_mode:
             self.tensorlang.print(message="[AUTOGRAD] Backward pass complete")
@@ -315,11 +338,25 @@ class ComputationGraph:
             self.gradients[tensor_name] = zeros_for(t, dtype=dtype)
 
         input_shape = self.tensors[tensor_name].shape
+        untouched = tensor_name in self._untouched
+        self._untouched.discard(tensor_name)
+
+        if _device_gradients.is_gradient(grad) and grad.shape == input_shape:
+            existing = self.gradients[tensor_name]
+            if untouched and existing.dtype == np.float32:
+                self.gradients[tensor_name] = grad      # 0 + grad: see device_gradients.contribution
+                return
+            if _device_gradients.is_gradient(existing):
+                self.gradients[tensor_name] = _device_gradients.add(self._gradient_device(), tensor_name, existing, grad)
+                return
+        # everything else is host arithmetic; a device gradient on either side is downloaded here
         grad_shape = np.asarray(grad).shape
 
         if input_shape != grad_shape:
             grad = self._unbroadcast(np.asarray(grad), input_shape)
 
+        if _device_gradients.is_gradient(grad):
+            grad = np.asarray(grad)
         self.gradients[tensor_name] += grad
 
     def _unbroadcast(self, grad: np.ndarray, target_shape: tuple) -> np.ndarray:
@@ -379,7 +416,12 @@ class ComputationGraph:
     # ----------------------------------------------------------------
     def _backward_add(self, node, output_grad):
         a, b = node.inputs
-        self._accumulate_grad(a, output_grad)
+        device = self._gradient_device()
+        if device is not None and _device_gradients.usable(output_grad) and any(
+                n in self.tensors and self.tensors[n].shape == output_grad.shape for n in (a, b)):
+            output_grad = _device_gradients.contribution(device, node.output_name, output_grad)
+            _device_gradients.count_add()
+        self._accumulate_grad(a, output_grad)          # one buffer for both: it is never written again
         self._accumulate_grad(b, output_grad)
 
     def _backward_minus(self, node, output_grad):

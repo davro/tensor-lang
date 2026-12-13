@@ -28,7 +28,7 @@ from tensorlang.codegen import CodegenMixin
 from tensorlang.constants import (OPTIMIZER_NAMES, dtype_numpy, promote_dtype,
                                  DEFAULT_LOSS_SCALE_FP32, DEFAULT_LOSS_SCALE_FP16)
 
-from tensorlang import device_weights
+from tensorlang import device_gradients, device_weights
 from tensorlang.dist import DistError, env_info
 from tensorlang.execution import ExecutionMixin, TensorLangRuntimeError
 from tensorlang.fusion import fuse_elementwise_chains
@@ -1063,6 +1063,7 @@ class TensorCompiler(CodegenMixin, ExecutionMixin, IOMixin, InteropMixin):
                         # TENSORLANG_DEVICE_WEIGHTS: values that were left on the device are read before it is freed
                         device_weights.resolve_all(tensors, cache_file_dir if self.cache_layers else None,
                                                    getattr(self, "_device_weight_cache", ()))
+                        device_gradients.release(self.comp_graph.gradients)     # TENSORLANG_DEVICE_GRADIENTS, likewise
 
                         freed_ptrs = set()
                         for name, alloc in gpu_allocs.items():

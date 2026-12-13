@@ -29,7 +29,7 @@ from tensorlang.autograd import ComputationGraph  # noqa: E402
 # The ranks run as threads with the real autograd. A GPU backward switch exported in the shell would send them to pycuda,
 # whose context belongs to one thread ("no currently active context"), so the module runs with those switches cleared.
 SWITCHES = ("TENSORLANG_GPU_BACKWARD", "TENSORLANG_GPU_BACKWARD_REUSE", "TENSORLANG_GPU_BACKWARD_CHECK",
-            "TENSORLANG_DEVICE_WEIGHTS")
+            "TENSORLANG_DEVICE_WEIGHTS", "TENSORLANG_DEVICE_GRADIENTS")
 _environ = mock.patch.dict(os.environ)
 
 

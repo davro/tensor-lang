@@ -43,6 +43,7 @@ PRESETS = {
         "tensorlang/constants.py", "tensorlang/tensor_lang.py", "tensorlang/fusion.py",
         "tensorlang/kernel_generator.py", "tensorlang/interop.py", "tensorlang/gpu_backward.py",
         "tensorlang/operand_check.py", "tensorlang/host_poison.py", "tensorlang/device_weights.py",
+        "tensorlang/device_gradients.py",
         "tensorlang.py", "tensorlang/gpu.py",
         "tensorlang/dist.py", "tensorlang/launcher.py", "tensorlang/kernel_cache.py",
         "tensorlang/test_runner.py", "tensorlang/tensor_verifier.py",

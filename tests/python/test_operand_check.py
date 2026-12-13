@@ -78,7 +78,8 @@ class ExecutorTests(unittest.TestCase):
         """One loop-body backward of y = x @ w. Returns (w gradient, cuda). `stale`: names whose device copy differs."""
         with mock.patch.dict(os.environ, environ), executor_module() as execution:
             # switches exported in the shell are not part of the case (the matmul stand-in takes no `resident`)
-            for key in (operand_check.ENV, gpu_backward.ENV, operand_check.REUSE_ENV, "TENSORLANG_DEVICE_WEIGHTS"):
+            for key in (operand_check.ENV, gpu_backward.ENV, operand_check.REUSE_ENV, "TENSORLANG_DEVICE_WEIGHTS",
+                        "TENSORLANG_DEVICE_GRADIENTS"):
                 if key not in environ:
                     os.environ.pop(key, None)
             h = make_harness(execution)

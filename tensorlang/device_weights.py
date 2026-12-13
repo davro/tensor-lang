@@ -57,7 +57,7 @@ def _register():
 
 
 def is_resident(x):
-    return type(x) is DeviceResident
+    return isinstance(x, DeviceResident)         # DeviceGradient (device_gradients.py) is one too
 
 
 class DeviceResident:

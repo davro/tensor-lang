@@ -14,7 +14,8 @@ import pycuda.driver as cuda
 from ctypes import c_float, c_int, c_void_p
 from pathlib import Path
 
-from tensorlang import device_weights, dist, host_poison, loop_vars, operand_check
+from tensorlang import device_gradients, device_weights, dist, host_poison, loop_vars, operand_check
+from tensorlang.device_weights import zeros_for
 from tensorlang.tensor_lang import TensorLang
 from tensorlang.constants import dtype_numpy, OPTIMIZER_NAMES
 
@@ -50,7 +51,7 @@ class ExecutionMixin:
             size_bytes = np_dtype.itemsize
         alloc = cuda.mem_alloc(size_bytes)
         gpu_allocs[name] = alloc
-        if name in tensors and isinstance(tensors[name], np.ndarray):
+        if name in tensors and (isinstance(tensors[name], np.ndarray) or device_gradients.is_gradient(tensors[name])):
             arr = np.ascontiguousarray(tensors[name], dtype=np_dtype)
             cuda.memcpy_htod(alloc, arr)
         return alloc
@@ -1429,15 +1430,18 @@ class ExecutionMixin:
         optimizers read `<w>_grad` of tensors declared `with grad`, and those buffers are made at compile time. The
         gradients of derived tensors therefore stay on the host (they are still recorded in `tensors` and `env` by the
         caller) and are neither allocated nor uploaded on every step. TENSORLANG_GRAD_UPLOAD=all restores the old
-        behaviour: allocate a buffer for every gradient and upload it."""
-        if name in gpu_allocs:
-            cuda.memcpy_htod(gpu_allocs[name], grad_tensor)
-            return True
-        if os.environ.get("TENSORLANG_GRAD_UPLOAD") == "all":
+        behaviour: allocate a buffer for every gradient and upload it.
+
+        A gradient that is still on the device (TENSORLANG_DEVICE_GRADIENTS) is copied there, device to device."""
+        if name not in gpu_allocs:
+            if os.environ.get("TENSORLANG_GRAD_UPLOAD") != "all":
+                return False
             gpu_allocs[name] = cuda.mem_alloc(grad_tensor.nbytes)
+        if device_gradients.is_gradient(grad_tensor):
+            cuda.memcpy_dtod(gpu_allocs[name], grad_tensor.device_buffer, grad_tensor.nbytes)
+        else:
             cuda.memcpy_htod(gpu_allocs[name], grad_tensor)
-            return True
-        return False
+        return True
 
     def _write_gradients(self, reached, scale, overflow, tensors, gpu_allocs, env, cuda, cache_file_dir=None):
         """Write `<name>_grad` after a backward pass: host entry, GPU buffer and `env`. Both backward sites use this.
@@ -1455,7 +1459,7 @@ class ExecutionMixin:
             self.comp_graph.grads_written.add(grad_name)
             grad_tensor = self.comp_graph.gradients[grad_name]
             if overflow:
-                grad_tensor = np.zeros_like(grad_tensor)
+                grad_tensor = zeros_for(grad_tensor)          # np.zeros_like, without downloading a device gradient
             else:
                 if scale != 1.0 and scale != 0.0:
                     grad_tensor = grad_tensor / scale           # unscale before the optimizer step

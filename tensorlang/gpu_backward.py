@@ -67,6 +67,28 @@ __global__ void gelu_backward(const float* x, const float* dy, float* dx, int n)
         dx[i] = dy[i] * (cdf + v * pdf);
     }
 }
+
+// TENSORLANG_DEVICE_GRADIENTS (tensorlang/device_gradients.py)
+__global__ void grad_plus_zero(const float* a, float* out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = a[i] + 0.0f;
+}
+
+__global__ void grad_add(const float* a, const float* b, float* out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = a[i] + b[i];
+}
+
+// both only ever write 1 to the flag, so the unsynchronised writes are harmless
+__global__ void grad_nonzero(const float* x, int* flag, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n && x[i] != 0.0f) *flag = 1;        // NaN != 0: non-zero, as np.any
+}
+
+__global__ void grad_not_finite(const float* x, int* flag, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n && !isfinite(x[i])) *flag = 1;
+}
 """
 
 
@@ -102,6 +124,8 @@ class _Device:
         mod = SourceModule(SOURCE)
         self._gemm = mod.get_function("gemm")
         self._gelu_bw = mod.get_function("gelu_backward")
+        self._grad = {name: mod.get_function(name)
+                      for name in ("grad_plus_zero", "grad_add", "grad_nonzero", "grad_not_finite")}
 
     def upload(self, arr):
         ptr = self.alloc(arr.nbytes)
@@ -129,6 +153,32 @@ class _Device:
 
     def gelu_backward(self, x, dy, dx, n):
         self._gelu_bw(x, dy, dx, np.int32(n), block=(256, 1, 1), grid=((n + 255) // 256, 1))
+
+    def _launch(self, name, n, *args):
+        self._grad[name](*args, np.int32(n), block=(256, 1, 1), grid=((n + 255) // 256, 1))
+
+    def grad_plus_zero(self, a, out, n):
+        self._launch("grad_plus_zero", n, a, out)
+
+    def grad_add(self, a, b, out, n):
+        self._launch("grad_add", n, a, b, out)
+
+    def grad_nonzero(self, x, flag, n):
+        self._launch("grad_nonzero", n, x, flag)
+
+    def grad_not_finite(self, x, flag, n):
+        self._launch("grad_not_finite", n, x, flag)
+
+    def grad_flag(self, kernel, buffers):
+        """Run `kernel` over every (buffer, n) with one shared flag, and say whether any of them set it."""
+        flag = self.alloc(4)
+        self.cuda.memcpy_htod(flag, np.zeros(1, dtype=np.int32))
+        for buf, n in buffers:
+            kernel(buf, flag, n)
+        out = np.empty(1, dtype=np.int32)
+        self.cuda.memcpy_dtoh(out, flag)
+        self.free(flag)
+        return bool(out[0])
 
 
 _device = None

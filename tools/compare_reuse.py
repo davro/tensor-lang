@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Does a switch change a program's results? TENSORLANG_GPU_BACKWARD_REUSE (the default) or TENSORLANG_DEVICE_WEIGHTS.
+"""Does a switch change a program's results? TENSORLANG_GPU_BACKWARD_REUSE (the default), TENSORLANG_DEVICE_WEIGHTS
+or TENSORLANG_DEVICE_GRADIENTS.
 
     python3 tools/compare_reuse.py build/ddp_bench/bench_s25.tl
     python3 tools/compare_reuse.py --switch device-weights build/ddp_bench/bench_s25.tl
@@ -8,7 +9,7 @@ Runs the program three times with the GPU backward and --cache-layers: twice wit
 .npy file the runs leave under cache/<program>/ is compared byte for byte. The two runs with the switch off must agree first,
 or a difference in the third would mean nothing. The third must also report that the switch acted (operands read from the
 device; optimizer results kept on the device). --switch device-weights runs all three with reuse on, so that only the one
-switch differs. Switches inherited from the shell are removed. The program's cache directory is deleted before each run.
+switch differs; --switch device-gradients runs all three with reuse and device weights on. Switches inherited from the shell are removed. The program's cache directory is deleted before each run.
 Run from the repository root.
 """
 import argparse
@@ -27,6 +28,7 @@ from tensorlang.kernel_cache import cache_key  # noqa: E402
 REUSE_LINE = re.compile(r"\[OPERAND REUSE\] (\d+) operands read from the device, (\d+) uploaded")
 KEPT_LINE = re.compile(r"\[DEVICE WEIGHTS\] (\d+) optimizer results kept on the device; (\d+) downloaded later, "
                        r"for (\d+) parameters")
+GRADIENTS_LINE = re.compile(r"\[DEVICE GRADIENTS\] (\d+) add nodes on the device, (\d+) gradients downloaded")
 
 # name -> (variable the third run sets, variables all three runs set, label, evidence pattern, evidence description)
 SWITCHES = {
@@ -34,9 +36,12 @@ SWITCHES = {
               "{0} operands read from the device, {1} uploaded"),
     "device-weights": ("TENSORLANG_DEVICE_WEIGHTS", {"TENSORLANG_GPU_BACKWARD_REUSE": "1"}, "device weights", KEPT_LINE,
                        "{0} optimizer results kept on the device, {1} downloaded later for {2} parameters"),
+    "device-gradients": ("TENSORLANG_DEVICE_GRADIENTS",
+                         {"TENSORLANG_GPU_BACKWARD_REUSE": "1", "TENSORLANG_DEVICE_WEIGHTS": "1"}, "device gradients",
+                         GRADIENTS_LINE, "{0} add nodes on the device, {1} gradients downloaded"),
 }
 REMOVED = ("TENSORLANG_GPU_BACKWARD_CHECK", "TENSORLANG_GPU_BACKWARD_REUSE", "TENSORLANG_HOST_SYNC",
-           "TENSORLANG_DEVICE_WEIGHTS", "TENSORLANG_POISON_HOST")
+           "TENSORLANG_DEVICE_WEIGHTS", "TENSORLANG_POISON_HOST", "TENSORLANG_DEVICE_GRADIENTS")
 
 
 def run_once(root, program, on, run, switch="reuse"):
