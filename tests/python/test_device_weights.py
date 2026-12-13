@@ -187,7 +187,8 @@ class AutogradTests(Clean):
         graph = self.graph(p)
         dev = Device()
         graph.operand_buffer = lambda op, name, host: Buffer(W) if name == "w" else None
-        with mock.patch.dict(os.environ, {gpu_backward.ENV: "1"}), \
+        environ = {gpu_backward.ENV: "1", "TENSORLANG_DEVICE_GRADIENTS": "0"}     # host gradients are compared below
+        with mock.patch.dict(os.environ, environ), \
                 mock.patch.object(gpu_backward, "_get_device", lambda: dev), contextlib.redirect_stdout(io.StringIO()):
             graph.backward("y", scale=1.0)        # (it warns that y is not a scalar loss)
         self.assertEqual(cuda.downloads, [])

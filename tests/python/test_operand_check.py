@@ -21,7 +21,8 @@ from tensorlang import gpu_backward, operand_check  # noqa: E402
 from tensorlang.autograd import ComputationGraph  # noqa: E402
 from test_loop_load import executor_module, make_harness  # noqa: E402
 
-ON = {operand_check.ENV: "1", gpu_backward.ENV: "1"}
+# the backward functions are mocked here, without the arguments that an exported TENSORLANG_DEVICE_GRADIENTS adds
+ON = {operand_check.ENV: "1", gpu_backward.ENV: "1", "TENSORLANG_DEVICE_GRADIENTS": "0"}
 
 
 def np_dtype(env, name):

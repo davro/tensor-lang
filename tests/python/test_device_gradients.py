@@ -1,4 +1,4 @@
-"""TENSORLANG_DEVICE_GRADIENTS (v0.5.14): the `add` node's gradient and its bookkeeping stay on the device.
+"""TENSORLANG_DEVICE_GRADIENTS (v0.5.14): the `add`, `matmul` and `gelu` gradients and its bookkeeping stay on the device.
 
 The device is a NumPy stand-in that counts the gradient downloads; the autograd and both backward sites of the executor are
 the real ones. Results must be byte for byte those of the host path. No GPU is used, so the kernels are not tested here:
@@ -41,15 +41,34 @@ class Cuda:
 
 class Device:
     def __init__(self):
-        self.cuda, self.writes, self.flags = Cuda(), [], 0
+        self.cuda, self.writes, self.flags, self.uploads = Cuda(), [], 0, []
 
     def alloc(self, nbytes):
         return Buffer(nbytes)
 
     def upload(self, arr):
+        self.uploads.append(arr.copy())
         buf = Buffer(arr.nbytes)
         buf.data[:] = arr.reshape(-1)
         return buf
+
+    def download(self, buf, shape):
+        out = np.empty(shape, F32)
+        self.cuda.memcpy_dtoh(out, buf)
+        return out
+
+    def free(self, *bufs):
+        for buf in bufs:
+            buf.data[:] = np.nan                # anything still reading this buffer would show
+
+    def gemm(self, a, b, c, M, N, K, lda, ldb, ldc, ta, tb, sa, sb, sc, batch):
+        for z in range(batch):
+            A = a.data[z * sa:][:(K if ta else M) * lda].reshape(-1, lda)
+            B = b.data[z * sb:][:(N if tb else K) * ldb].reshape(-1, ldb)
+            c.data[z * sc:z * sc + M * N] = ((A.T if ta else A)[:M, :K] @ (B.T if tb else B)[:K, :N] + F32(0)).reshape(-1)
+
+    def gelu_backward(self, x, dy, dx, n):
+        dx.data[:n] = dy.data[:n] * (x.data[:n] > 0) + F32(0)       # not gelu: it only has to be the same both ways
 
     def _write(self, out, values):
         self.writes.append(out)
@@ -81,7 +100,7 @@ def switches(on):
 def run_graph(on, nodes, values, leaves, scale=1.0, loss="loss"):
     """backward() over `nodes` [(op, out, inputs)] on `values`. Returns (graph, device)."""
     device = Device()
-    with switches(on), mock.patch("tensorlang.gpu_backward.matmul_backward", return_value=None):
+    with switches(on), mock.patch("tensorlang.gpu_backward._get_device", return_value=device):
         graph = ComputationGraph()
         graph.grad_device = device
         for op, out, inputs in nodes:
@@ -200,6 +219,44 @@ class AutogradTests(unittest.TestCase):
             self.assertIsNone(graph._gradient_device())
 
 
+class MatmulGeluTests(unittest.TestCase):
+    """h = x @ w1, g = gelu(h), y = g @ w2, z = y + g: g gets a device gradient from `add` and one from `matmul`."""
+
+    def graph(self, on, batch=()):
+        rng = np.random.default_rng(1)
+        x, w1, w2 = [rng.standard_normal(batch + shape).astype(F32) for shape in ((3, 5), (5, 4), (4, 4))]
+        h = x @ w1
+        g = h * (h > 0)
+        y = g @ w2
+        z = y + g
+        values = {"x": x, "w1": w1, "w2": w2, "h": h, "g": g, "y": y, "z": z, "zero": np.zeros_like(z),
+                  "loss": np.asarray(np.mean(z ** 2), F32)}
+        nodes = [("matmul", "h", ("x", "w1")), ("gelu", "g", ("h",)), ("matmul", "y", ("g", "w2")),
+                 ("add", "z", ("y", "g")), ("mse_loss", "loss", ("z", "zero"))]
+        return run_graph(on, nodes, values, {"w1", "w2"})
+
+    def test_a_connected_chain_copies_up_only_what_the_host_made_and_downloads_nothing(self):
+        for batch in ((), (2,)):
+            with self.subTest(batch=batch):
+                dg.reset()
+                host, _ = self.graph(False, batch)
+                graph, device = self.graph(True, batch)
+                self.assertEqual(device.cuda.downloads, [])
+                self.assertEqual({n: dg.is_gradient(graph.gradients[n]) for n in ("y", "g", "h", "w1", "w2")},
+                                 dict.fromkeys(("y", "g", "h", "w1", "w2"), True))
+                z = graph.gradients["z"]                # made by the host (mse_loss): the one gradient that goes up
+                self.assertEqual(sum(np.array_equal(u, z) for u in device.uploads), 1)
+                self.assertEqual(len(device.uploads), 6)        # it, two operands per matmul, gelu's one
+                self.assertEqual(bytes_of(graph.gradients), bytes_of(host.gradients))
+                self.assertEqual((dg.STATS["add"], dg.STATS["matmul"], dg.STATS["gelu"]), (1, 2, 1))
+
+    def test_with_the_switch_off_the_gpu_backward_downloads_its_results_as_before(self):
+        dg.reset()
+        graph, device = self.graph(False)
+        self.assertEqual(len(device.cuda.downloads), 5)         # two per matmul, one for gelu
+        self.assertFalse(any(dg.is_gradient(g) for g in graph.gradients.values()))
+
+
 class ExecutorTests(unittest.TestCase):
     """w_grad of loss = mse(x @ w + bias, 0) with a full-sized bias: written from an add node's device gradient."""
 
@@ -210,7 +267,8 @@ class ExecutorTests(unittest.TestCase):
         cuda.memcpy_htod.side_effect = lambda name, arr: gpu.__setitem__(name, np.array(arr))
         cuda.memcpy_dtod.side_effect = lambda name, buf, nbytes: gpu.__setitem__(
             name, buf.data[:nbytes // 4].reshape(2, 1).copy())
-        with switches(on), executor_module() as execution:
+        with switches(on), mock.patch("tensorlang.gpu_backward._get_device", return_value=device), \
+                executor_module() as execution:
             h = make_harness(execution)
             graph = h.comp_graph = ComputationGraph()
             graph.grad_device = device
@@ -240,7 +298,7 @@ class ExecutorTests(unittest.TestCase):
                 self.assertTrue(dg.is_gradient(value))
                 self.assertEqual(cuda.memcpy_dtod.call_count, 1)
                 self.assertEqual(cuda.memcpy_htod.call_count, 0)
-                self.assertEqual(device.cuda.downloads, [2])      # once: matmul reads y's gradient, the same buffer
+                self.assertEqual(device.cuda.downloads, [])       # matmul reads y's gradient where it is
                 self.assertEqual(gpu.tobytes(), host_gpu.tobytes())
                 self.assertEqual(np.asarray(value).tobytes(), np.asarray(host_value).tobytes())
 
@@ -251,7 +309,7 @@ class ExecutorTests(unittest.TestCase):
                 np.testing.assert_array_equal(value, np.zeros((2, 1)))
                 np.testing.assert_array_equal(gpu, np.zeros((2, 1)))
                 self.assertEqual(cuda.memcpy_dtod.call_count, 0)
-                self.assertEqual(device.cuda.downloads, [2])      # matmul's read, nothing for writing the zeros
+                self.assertEqual(device.cuda.downloads, [])       # matmul reads y's gradient where it is
 
     def test_writing_zeros_over_a_gradient_nothing_has_read_downloads_nothing(self):
         device = Device()

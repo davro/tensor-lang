@@ -139,7 +139,8 @@ class FindTests(unittest.TestCase):
         graph.gradients = {}
         graph.operand_buffer = lambda op, name, host: asked.append(name) or buffers[name]
         node = graph.nodes[0]
-        with mock.patch.dict(os.environ, {gpu_backward.ENV: "1"}), mock.patch.object(gpu_backward, "_get_device", lambda: dev):
+        environ = {gpu_backward.ENV: "1", "TENSORLANG_DEVICE_GRADIENTS": "0"}     # an exported switch must not reach the mock
+        with mock.patch.dict(os.environ, environ), mock.patch.object(gpu_backward, "_get_device", lambda: dev):
             graph._backward_matmul(node, G)
         self.assertEqual((asked, len(dev.uploads)), (["a", "b"], 1))
         np.testing.assert_array_equal(graph.gradients["a"], G @ B.T)

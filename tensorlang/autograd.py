@@ -421,7 +421,7 @@ class ComputationGraph:
         if device is not None and _device_gradients.usable(output_grad) and any(
                 n in self.tensors and self.tensors[n].shape == output_grad.shape for n in (a, b)):
             output_grad = _device_gradients.contribution(device, node.output_name, output_grad)
-            _device_gradients.count_add()
+            _device_gradients.count("add")
         self._accumulate_grad(a, output_grad)          # one buffer for both: it is never written again
         self._accumulate_grad(b, output_grad)
 
@@ -449,19 +449,25 @@ class ComputationGraph:
         a, b = node.inputs
         a_val = self.tensors[a]
         b_val = self.tensors[b]
-        og = np.asarray(output_grad)
 
         reuse = {}
         if self.operand_buffer:
             reuse["resident"] = (lambda: self.operand_buffer("matmul", a, a_val),
                                  lambda: self.operand_buffer("matmul", b, b_val))
+        device = self._gradient_device()
+        if device is not None:
+            reuse.update(device=device, keep=True)
+        og = output_grad if _device_gradients.is_gradient(output_grad) else np.asarray(output_grad)
         gpu = _gpu_backward.matmul_backward(a_val, b_val, og, **reuse) if _gpu_backward.enabled() else None
         if gpu is not None:
             grad_a, grad_b = gpu
+            if device is not None:
+                _device_gradients.count("matmul")
             if self.operand_check:
                 self.operand_check("matmul", a, a_val)
                 self.operand_check("matmul", b, b_val)
         else:
+            og = np.asarray(og)
             grad_a = og @ b_val.swapaxes(-2, -1)
             grad_b = a_val.swapaxes(-2, -1) @ og
 
@@ -494,10 +500,15 @@ class ComputationGraph:
         reuse = {}
         if self.operand_buffer:
             reuse["resident"] = (lambda: self.operand_buffer("gelu", inp, x),)
+        device = self._gradient_device()
+        if device is not None:
+            reuse.update(device=device, keep=True)
         gpu = _gpu_backward.gelu_backward(x, output_grad, **reuse) if _gpu_backward.enabled() else None
         if gpu is not None:
             if self.operand_check:
                 self.operand_check("gelu", inp, x)
+            if device is not None:
+                _device_gradients.count("gelu")
             self._accumulate_grad(inp, gpu)
             return
         # normal_cdf is vectorised NumPy; the per-element np.vectorize(math.erf) it replaced took 13 ms for 32K elements

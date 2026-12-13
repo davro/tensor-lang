@@ -18,7 +18,7 @@ import atexit
 import os
 import numpy as np
 
-from tensorlang import device_weights
+from tensorlang import device_gradients, device_weights
 
 ENV = "TENSORLANG_GPU_BACKWARD"
 MIN_ENV = "TENSORLANG_GPU_BACKWARD_MIN"
@@ -54,7 +54,8 @@ __global__ void gemm(const float* A, const float* B, float* C, int M, int N, int
         for (int k = 0; k < TILE; ++k) acc += As[threadIdx.y][k] * Bs[k][threadIdx.x];
         __syncthreads();
     }
-    if (row < M && col < N) C[(size_t)row * ldc + col] = acc;
+    // + 0.0f: never -0.0, so a result kept on the device is bit for bit what `zeros + result` gives on the host
+    if (row < M && col < N) C[(size_t)row * ldc + col] = acc + 0.0f;
 }
 
 // d gelu(x) / dx = Phi(x) + x * phi(x)   (exact erf form, as the forward kernel), times the incoming gradient
@@ -64,7 +65,7 @@ __global__ void gelu_backward(const float* x, const float* dy, float* dx, int n)
         float v = x[i];
         float cdf = 0.5f * (1.0f + erff(v * 0.70710678118654752f));
         float pdf = expf(-0.5f * v * v) * 0.39894228040143268f;
-        dx[i] = dy[i] * (cdf + v * pdf);
+        dx[i] = dy[i] * (cdf + v * pdf) + 0.0f;      // + 0.0f: as in gemm
     }
 }
 
@@ -213,12 +214,28 @@ def _operand(dev, arr, find, owned):
     return ptr
 
 
-def matmul_backward(a, b, og, device=None, resident=None):
+def _incoming(x):
+    """The incoming gradient: an ndarray, or a device gradient left where it is."""
+    return x if device_gradients.is_gradient(x) else np.asarray(x)
+
+
+def _gradient_buffer(dev, og, owned):
+    """A device pointer to the incoming gradient. A device gradient's own buffer is only read, and never freed here."""
+    if device_gradients.is_gradient(og):
+        return og.device_buffer
+    ptr = dev.upload(np.ascontiguousarray(og, dtype=np.float32))
+    owned.append(ptr)
+    return ptr
+
+
+def matmul_backward(a, b, og, device=None, resident=None, keep=False):
     """(grad_a, grad_b) for C = a @ b, or None if this case is not handled. a (..,M,K), b (..,K,N), og (..,M,N).
 
     `resident`, if given, is one callable per forward operand (a, b), returning a device pointer that already holds that
-    operand's row-major bytes, or None to upload it as usual. Such a buffer is only read, and is never freed here."""
-    a, b, og = _host(a), _host(b), np.asarray(og)
+    operand's row-major bytes, or None to upload it as usual. Such a buffer is only read, and is never freed here.
+
+    `keep` (TENSORLANG_DEVICE_GRADIENTS) returns the two results as device gradients instead of downloading them."""
+    a, b, og = _host(a), _host(b), _incoming(og)
     if a.dtype != np.float32 or b.dtype != np.float32 or og.dtype not in (np.float32, np.float64):
         return None
     if a.ndim != b.ndim or a.ndim != og.ndim or a.ndim not in (2, 3):
@@ -235,28 +252,34 @@ def matmul_backward(a, b, og, device=None, resident=None):
     if dev is None:
         return None
     batch = int(np.prod(a.shape[:-2])) if a.ndim == 3 else 1
-    og = np.ascontiguousarray(og, dtype=np.float32)    # a and b are float32 (checked above); _operand makes them contiguous
     find_a, find_b = resident or (None, None)
     owned = []                                          # what this call allocated, and therefore frees
     pa, pb = _operand(dev, a, find_a, owned), _operand(dev, b, find_b, owned)
-    pg = dev.upload(og)
-    ga = dev.alloc(a.nbytes)
+    pg = _gradient_buffer(dev, og, owned)
+    ga = dev.alloc(a.nbytes)            # a and b are float32 (checked above), so these are too
     gb = dev.alloc(b.nbytes)
+    if not keep:
+        owned += [ga, gb]
     try:
         # grad_a (M x K) = og (M x N) @ b^T : op(B)[n][k] = b[k][n] with b stored K x N  -> transB
         dev.gemm(pg, pb, ga, M, K, N, N, N, K, 0, 1, M * N, K * N, M * K, batch)
         # grad_b (K x N) = a^T @ og            : op(A)[k][m] = a[m][k] with a stored M x K  -> transA
         dev.gemm(pa, pg, gb, K, N, M, K, N, N, 1, 0, M * K, M * N, K * N, batch)
-        result = dev.download(ga, a.shape), dev.download(gb, b.shape)
+        if keep:
+            result = (device_gradients.wrap(dev, "matmul grad a", a.shape, ga),
+                      device_gradients.wrap(dev, "matmul grad b", b.shape, gb))
+        else:
+            result = dev.download(ga, a.shape), dev.download(gb, b.shape)
         _count("matmul")
         return result
     finally:
-        dev.free(*owned, pg, ga, gb)
+        dev.free(*owned)
 
 
-def gelu_backward(x, og, device=None, resident=None):
-    """og * gelu'(x) as float32, or None if not handled. `resident` as for matmul_backward, with one callable (for x)."""
-    x, og = _host(x), np.asarray(og)
+def gelu_backward(x, og, device=None, resident=None, keep=False):
+    """og * gelu'(x) as float32, or None if not handled. `resident` and `keep` as for matmul_backward, with one
+    callable (for x)."""
+    x, og = _host(x), _incoming(og)
     if x.dtype != np.float32 or og.dtype not in (np.float32, np.float64) or x.shape != og.shape or x.size == 0:
         return None
     if _too_small(x):
@@ -264,15 +287,16 @@ def gelu_backward(x, og, device=None, resident=None):
     dev = device or _get_device()
     if dev is None:
         return None
-    og = np.ascontiguousarray(og, dtype=np.float32)
     owned = []
     px = _operand(dev, x, resident[0] if resident else None, owned)
-    pg = dev.upload(og)
+    pg = _gradient_buffer(dev, og, owned)
     po = dev.alloc(x.nbytes)
+    if not keep:
+        owned.append(po)
     try:
         dev.gelu_backward(px, pg, po, x.size)
-        result = dev.download(po, x.shape)
+        result = device_gradients.wrap(dev, "gelu grad", x.shape, po) if keep else dev.download(po, x.shape)
         _count("gelu")
         return result
     finally:
-        dev.free(*owned, pg, po)
+        dev.free(*owned)

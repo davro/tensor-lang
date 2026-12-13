@@ -1,15 +1,16 @@
 """Gradients that stay on the device (TENSORLANG_DEVICE_GRADIENTS=1, opt-in; needs TENSORLANG_GPU_BACKWARD=1).
 
-First step: the `add` node and the bookkeeping that would otherwise download its result at once. autograd's `gradients` dict
+So far: the `add`, `matmul` and `gelu` nodes and the bookkeeping that would otherwise download their results at once. autograd's `gradients` dict
 may hold a DeviceGradient: the DeviceResident placeholder of device_weights.py over a buffer of this module's own, so a NumPy
 op that reads it downloads it, once. Unlike a weight's buffer, a gradient's buffer is NEVER written after the placeholder
 exists. An accumulate writes a new buffer, which lets two tensors share one gradient without a copy and keeps every earlier
 reference right. Buffers are released by garbage collection (they come from gpu_backward's pool).
 
-What runs on the device: the incoming gradient of an `add` node (+ 0.0, so that -0.0 becomes +0.0 as in the host's
-`zeros + g`), the sum of two device gradients, the zero-gradient skip test, the overflow scan of the device gradients (one
-flag for all of them) and the copy into a `<w>_grad` buffer. Everything else reads the host copy. While the ops around `add`
-are NumPy this adds copies (the incoming gradient goes up, the result comes down): it is correct, not yet faster.
+What runs on the device: the results of the GPU backward's `matmul` and `gelu` (their kernels end in + 0.0f), which also
+read an incoming device gradient in place; the incoming gradient of an `add` node (+ 0.0, so that -0.0 becomes +0.0 as in
+the host's `zeros + g`), the sum of two device gradients, the zero-gradient skip test, the overflow scan of the device gradients (one
+flag for all of them) and the copy into a `<w>_grad` buffer. Everything else reads the host copy. A NumPy op next to
+one of these costs a copy that the host path may not have had, so only a connected chain gains.
 
 Only float32 gradients. Off in debug mode.
 """
@@ -23,7 +24,7 @@ from tensorlang import device_weights
 ENV = "TENSORLANG_DEVICE_GRADIENTS"
 TAG = "[DEVICE GRADIENTS]"
 
-STATS = {"add": 0, "downloaded": 0}
+STATS = {"add": 0, "matmul": 0, "gelu": 0, "downloaded": 0}
 _registered = False
 
 
@@ -32,16 +33,18 @@ def enabled():
 
 
 def reset():
-    STATS["add"] = STATS["downloaded"] = 0
+    for key in STATS:
+        STATS[key] = 0
 
 
 def report():
-    return f"{TAG} {STATS['add']} add nodes on the device, {STATS['downloaded']} gradients downloaded"
+    return (f"{TAG} on the device: {STATS['add']} add, {STATS['matmul']} matmul, {STATS['gelu']} gelu; "
+            f"{STATS['downloaded']} gradients downloaded")
 
 
-def count_add():
+def count(kind):
     global _registered
-    STATS["add"] += 1
+    STATS[kind] += 1
     if not _registered:
         _registered = True
         atexit.register(lambda: print(report()))
@@ -70,7 +73,7 @@ def usable(x):
     return x.dtype == np.float32 and x.size > 0
 
 
-def _wrap(dev, name, shape, buffer):
+def wrap(dev, name, shape, buffer):
     return DeviceGradient(name, shape, np.float32, buffer, dev.cuda)
 
 
@@ -82,14 +85,14 @@ def contribution(dev, name, grad):
     """`0 + grad` as a device gradient: what the first accumulate into a zero-filled host gradient gives."""
     out = dev.alloc(grad.nbytes)
     dev.grad_plus_zero(_buffer(dev, grad), out, grad.size)
-    return _wrap(dev, name, grad.shape, out)
+    return wrap(dev, name, grad.shape, out)
 
 
 def add(dev, name, a, b):
     """a + b for two device gradients of one shape, in a new buffer."""
     out = dev.alloc(a.nbytes)
     dev.grad_add(a.device_buffer, b.device_buffer, out, a.size)
-    return _wrap(dev, name, a.shape, out)
+    return wrap(dev, name, a.shape, out)
 
 
 def any_nonzero(dev, grad):
