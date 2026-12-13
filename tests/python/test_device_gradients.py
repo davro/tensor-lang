@@ -179,6 +179,19 @@ class AutogradTests(unittest.TestCase):
                 graph, _ = run_graph(True, nodes, values, {"a", "b", "c"})
                 self.assertTrue(graph.overflow_detected)
 
+    def test_a_contribution_through_an_alias_is_not_replaced_by_a_later_device_gradient(self):
+        a, b, _ = self.abc
+        s = a + b
+        u = s + a                                   # a reaches the loss through s, through u, and through the alias
+        v = u + a
+        values = {"a": a, "b": b, "s": s, "alias": a, "u": u, "v": v, "zero": np.zeros_like(a),
+                  "loss": np.asarray(np.mean(v ** 2), F32)}
+        nodes = [("add", "s", ("a", "b")), ("identity", "alias", ("a",)), ("add", "u", ("s", "alias")),
+                 ("mse_loss", "loss", ("u", "zero"))]
+        host, _ = run_graph(False, nodes, values, {"a", "b"})
+        graph, _ = run_graph(True, nodes, values, {"a", "b"})
+        self.assertEqual(bytes_of(graph.gradients), bytes_of(host.gradients))
+
     def test_without_the_gpu_backward_the_switch_does_nothing(self):
         nodes, values = chain(*self.abc)
         with mock.patch.dict(os.environ, {dg.ENV: "1", "TENSORLANG_GPU_BACKWARD": "0"}):

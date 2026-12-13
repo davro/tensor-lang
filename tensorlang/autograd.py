@@ -308,6 +308,7 @@ class ComputationGraph:
         elif ot in ("identity", "alias", "copy"):
             if node.inputs:
                 inp = node.inputs[0]
+                self._untouched.discard(inp)      # writes past _accumulate_grad: inp's gradient is no longer just zeros
                 if inp in self.gradients:
                     self.gradients[inp] = self.gradients[inp] + output_grad
                 else:
