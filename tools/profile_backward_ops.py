@@ -59,7 +59,7 @@ def main():
 
     import numpy as real_np
 
-    from tensorlang import autograd
+    from tensorlang import autograd, device_weights
 
     G = autograd.ComputationGraph
     stats = defaultdict(lambda: [0, 0.0, 0])        # op type -> [calls, seconds, gradient elements]
@@ -156,6 +156,7 @@ def main():
     G._backward_node = timed_node
     G.backward = timed_backward
     autograd.np = proxy
+    device_weights.np = proxy          # zeros_for: backward() fills the gradient of a placeholder through it
 
     from tensorlang.compiler import TensorCompiler
 
@@ -166,6 +167,7 @@ def main():
     G._backward_node = orig_node
     G.backward = orig_backward
     autograd.np = real_np
+    device_weights.np = real_np
 
     measured = state["passes"] - min(state["passes"], a.skip)
     if not measured:

@@ -1031,7 +1031,7 @@ class ExecutionMixin:
 
                 for tname, tval in tensors.items():
                     requires_grad = tname in self.requires_grad_tensors
-                    self.comp_graph.register_tensor(tname, tval, requires_grad)
+                    self.comp_graph.register_tensor(tname, tval, requires_grad, init_gradient=False)
 
                 scale = self._current_scale if getattr(self, "_current_scale", None) is not None else (self._loss_scale if getattr(self, "_loss_scale", None) is not None else 1.0)
 
@@ -1513,7 +1513,7 @@ class ExecutionMixin:
 
         for name, value in list(tensors.items()):
             requires_grad = name in self.requires_grad_tensors
-            self.comp_graph.register_tensor(name, value, requires_grad)
+            self.comp_graph.register_tensor(name, value, requires_grad, init_gradient=False)
 
         scale = self._current_scale if getattr(self, "_current_scale", None) is not None else 1.0
         self.comp_graph.active_branch_path = tuple(active_branch_path or ())

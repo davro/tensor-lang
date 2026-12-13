@@ -50,11 +50,14 @@ class ComputationGraph:
         # device buffer the GPU backward may read instead of uploading the array, or None.
         self.operand_buffer = None
 
-    def register_tensor(self, name: str, value: np.ndarray, requires_grad: bool = False):
+    def register_tensor(self, name: str, value: np.ndarray, requires_grad: bool = False, init_gradient: bool = True):
+        """`init_gradient=False` is for a caller that empties `gradients` before its backward pass (the executor does):
+        the zero-filled gradient made here would be thrown away unread, and backward() makes its own."""
         self.tensors[name] = value
         if requires_grad:
             self.requires_grad.add(name)
-            self.gradients[name] = zeros_for(value)
+            if init_gradient:
+                self.gradients[name] = zeros_for(value)
 
     def add_operation(self, op_type: str, output_name: str, inputs: list[str],
                      metadata: dict | None = None):
