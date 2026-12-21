@@ -342,6 +342,13 @@ class ComputationGraph:
         untouched = tensor_name in self._untouched
         self._untouched.discard(tensor_name)
 
+        if (_device_gradients.is_gradient(grad) and grad.ndim == 2 and input_shape == grad.shape[1:]
+                and (dev := self._gradient_device()) is not None):
+            summed = _gpu_backward.column_sum(grad, dev)       # the bias of an add: summed over the rows, on the device
+            if summed is not None:
+                _device_gradients.count("column_sum")
+                grad = summed
+
         if _device_gradients.is_gradient(grad) and grad.shape == input_shape:
             existing = self.gradients[tensor_name]
             if untouched and existing.dtype == np.float32:
@@ -849,6 +856,14 @@ class ComputationGraph:
         else:
             axes = tuple(a % x.ndim for a in axis)
         eps = node.metadata.get('eps', 1e-5)
+
+        device = self._gradient_device()
+        if device is not None and axes == (x.ndim - 1,):
+            grad = _gpu_backward.layer_norm_backward(x, output_grad, eps, device=device)
+            if grad is not None:
+                _device_gradients.count("layer_norm")
+                self._accumulate_grad(inp, grad)
+                return
         og = np.asarray(output_grad)
 
         mean = x.mean(axis=axes, keepdims=True)

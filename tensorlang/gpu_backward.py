@@ -90,10 +90,96 @@ __global__ void grad_not_finite(const float* x, int* flag, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n && !isfinite(x[i])) *flag = 1;
 }
+
+// TENSORLANG_DEVICE_GRADIENTS: layer_norm backward over the last axis, byte for byte the NumPy expression in autograd.py.
+// The __f*_rn intrinsics are never fused into a multiply-add, and the sums add in np.sum's pairwise order.
+__device__ float pairwise0(const float* a, int n) {
+    if (n < 8) {
+        float res = -0.0f;
+        for (int i = 0; i < n; ++i) res = __fadd_rn(res, a[i]);
+        return res;
+    }
+    float r[8];
+    for (int j = 0; j < 8; ++j) r[j] = a[j];
+    int i = 8;
+    for (; i < n - n % 8; i += 8)
+        for (int j = 0; j < 8; ++j) r[j] = __fadd_rn(r[j], a[i + j]);
+    float res = __fadd_rn(__fadd_rn(__fadd_rn(r[0], r[1]), __fadd_rn(r[2], r[3])),
+                          __fadd_rn(__fadd_rn(r[4], r[5]), __fadd_rn(r[6], r[7])));
+    for (; i < n; ++i) res = __fadd_rn(res, a[i]);
+    return res;
+}
+__device__ float pairwise1(const float* a, int n) {
+    if (n <= 128) return pairwise0(a, n);
+    int m = n / 2;
+    m -= m % 8;
+    return __fadd_rn(pairwise0(a, m), pairwise0(a + m, n - m));
+}
+__device__ float pairwise2(const float* a, int n) {
+    if (n <= 128) return pairwise0(a, n);
+    int m = n / 2;
+    m -= m % 8;
+    return __fadd_rn(pairwise1(a, m), pairwise1(a + m, n - m));
+}
+__device__ float pairwise3(const float* a, int n) {
+    if (n <= 128) return pairwise0(a, n);
+    int m = n / 2;
+    m -= m % 8;
+    return __fadd_rn(pairwise2(a, m), pairwise2(a + m, n - m));
+}
+__device__ float pairwise4(const float* a, int n) {
+    if (n <= 128) return pairwise0(a, n);
+    int m = n / 2;
+    m -= m % 8;
+    return __fadd_rn(pairwise3(a, m), pairwise3(a + m, n - m));
+}
+__device__ float pairwise5(const float* a, int n) {
+    if (n <= 128) return pairwise0(a, n);
+    int m = n / 2;
+    m -= m % 8;
+    return __fadd_rn(pairwise4(a, m), pairwise4(a + m, n - m));
+}
+
+// one thread per row. mean, sd and pw = (var + eps) ** -1.5 come from the host, per row: they depend only on x, and a GPU
+// powf does not round as NumPy's does. scratch is rows * n floats.
+__global__ void layer_norm_backward(const float* x, const float* dy, const float* mean, const float* sd, const float* pw,
+                                    float* scratch, float* dx, int rows, int n) {
+    int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= rows) return;
+    size_t at = (size_t)row * n;
+    x += at; dy += at; scratch += at; dx += at;
+    float m = mean[row], s = sd[row], p = pw[row], count = (float)n;
+    for (int i = 0; i < n; ++i)
+        scratch[i] = __fmul_rn(__fmul_rn(__fmul_rn(dy[i], __fsub_rn(x[i], m)), -0.5f), p);
+    float grad_var = pairwise5(scratch, n);
+    for (int i = 0; i < n; ++i) scratch[i] = __fdiv_rn(__fmul_rn(dy[i], -1.0f), s);
+    float from_std = pairwise5(scratch, n);
+    for (int i = 0; i < n; ++i) scratch[i] = __fmul_rn(-2.0f, __fsub_rn(x[i], m));
+    float centred = pairwise5(scratch, n);
+    float grad_mean = __fadd_rn(from_std, __fdiv_rn(__fmul_rn(grad_var, centred), count));
+    float shift = __fdiv_rn(grad_mean, count), twice = __fmul_rn(grad_var, 2.0f);
+    for (int i = 0; i < n; ++i) {
+        float a = __fdiv_rn(dy[i], s);
+        float b = __fdiv_rn(__fmul_rn(twice, __fsub_rn(x[i], m)), count);
+        dx[i] = __fadd_rn(__fadd_rn(a, b), shift) + 0.0f;      // + 0.0f: as in gemm
+    }
+}
+// end layer_norm
+
+// TENSORLANG_DEVICE_GRADIENTS: a.sum(axis=0) for a of shape (rows, cols), cols >= 2: NumPy adds the rows in order, starting
+// from the first. (A single column is summed pairwise instead, so it stays on the host.)
+__global__ void column_sum(const float* a, float* out, int rows, int cols) {
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= cols) return;
+    float acc = a[j];
+    for (int i = 1; i < rows; ++i) acc = __fadd_rn(acc, a[(size_t)i * cols + j]);
+    out[j] = acc + 0.0f;                                       // + 0.0f: as in gemm
+}
+// end column_sum
 """
 
 
-STATS = {"matmul": 0, "gelu": 0}
+STATS = {"matmul": 0, "gelu": 0, "layer_norm": 0, "column_sum": 0}
 _atexit_registered = False
 
 
@@ -125,6 +211,8 @@ class _Device:
         mod = SourceModule(SOURCE)
         self._gemm = mod.get_function("gemm")
         self._gelu_bw = mod.get_function("gelu_backward")
+        self._layer_norm_bw = mod.get_function("layer_norm_backward")
+        self._column_sum = mod.get_function("column_sum")
         self._grad = {name: mod.get_function(name)
                       for name in ("grad_plus_zero", "grad_add", "grad_nonzero", "grad_not_finite")}
 
@@ -154,6 +242,13 @@ class _Device:
 
     def gelu_backward(self, x, dy, dx, n):
         self._gelu_bw(x, dy, dx, np.int32(n), block=(256, 1, 1), grid=((n + 255) // 256, 1))
+
+    def layer_norm_backward(self, x, dy, mean, sd, pw, scratch, dx, rows, n):
+        self._layer_norm_bw(x, dy, mean, sd, pw, scratch, dx, np.int32(rows), np.int32(n),
+                            block=(64, 1, 1), grid=((rows + 63) // 64, 1))
+
+    def column_sum(self, a, out, rows, cols):
+        self._column_sum(a, out, np.int32(rows), np.int32(cols), block=(64, 1, 1), grid=((cols + 63) // 64, 1))
 
     def _launch(self, name, n, *args):
         self._grad[name](*args, np.int32(n), block=(256, 1, 1), grid=((n + 255) // 256, 1))
@@ -298,5 +393,51 @@ def gelu_backward(x, og, device=None, resident=None, keep=False):
         result = device_gradients.wrap(dev, "gelu grad", x.shape, po) if keep else dev.download(po, x.shape)
         _count("gelu")
         return result
+    finally:
+        dev.free(*owned)
+
+
+def column_sum(grad, device=None):
+    """grad.sum(axis=0) for a device gradient of shape (rows, cols) as a device gradient, or None if not handled."""
+    if grad.dtype != np.float32 or grad.ndim != 2 or grad.shape[1] < 2 or grad.shape[0] < 1:
+        return None
+    dev = device or _get_device()
+    if dev is None:
+        return None
+    out = dev.alloc(grad.shape[1] * 4)
+    dev.column_sum(grad.device_buffer, out, grad.shape[0], grad.shape[1])
+    _count("column_sum")
+    return device_gradients.wrap(dev, "column sum", grad.shape[1:], out)
+
+
+LAYER_NORM_MAX = 128 << 5         # what the kernel's ladder of pairwise sums covers
+
+
+def layer_norm_backward(x, og, eps, device=None):
+    """d/dx of layer_norm over x's last axis as a device gradient, or None if not handled. Only for
+    TENSORLANG_DEVICE_GRADIENTS: the result is never downloaded here."""
+    x, og = _host(x), _incoming(og)
+    if x.dtype != np.float32 or og.dtype != np.float32 or x.shape != og.shape or x.size == 0 or x.ndim < 1:
+        return None
+    n = x.shape[-1]
+    if n > LAYER_NORM_MAX or _too_small(x):
+        return None
+    dev = device or _get_device()
+    if dev is None:
+        return None
+    x = np.ascontiguousarray(x)
+    var = x.var(axis=-1, keepdims=True)
+    # the same expressions as autograd._backward_layer_norm, so the same bytes
+    rows_of = (x.mean(axis=-1, keepdims=True), np.sqrt(var + eps), (var + eps) ** -1.5)
+    owned = []
+    px = _operand(dev, x, None, owned)
+    pg = _gradient_buffer(dev, og, owned)
+    scalars = [dev.upload(np.ascontiguousarray(a, dtype=np.float32)) for a in rows_of]
+    scratch, out = dev.alloc(x.nbytes), dev.alloc(x.nbytes)
+    owned += scalars + [scratch]
+    try:
+        dev.layer_norm_backward(px, pg, *scalars, scratch, out, x.size // n, n)
+        _count("layer_norm")
+        return device_gradients.wrap(dev, "layer_norm grad", x.shape, out)
     finally:
         dev.free(*owned)

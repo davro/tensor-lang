@@ -28,7 +28,7 @@ from tensorlang.kernel_cache import cache_key  # noqa: E402
 REUSE_LINE = re.compile(r"\[OPERAND REUSE\] (\d+) operands read from the device, (\d+) uploaded")
 KEPT_LINE = re.compile(r"\[DEVICE WEIGHTS\] (\d+) optimizer results kept on the device; (\d+) downloaded later, "
                        r"for (\d+) parameters")
-GRADIENTS_LINE = re.compile(r"\[DEVICE GRADIENTS\] on the device: (\d+) add, (\d+) matmul, (\d+) gelu; (\d+) gradients downloaded")
+GRADIENTS_LINE = re.compile(r"\[DEVICE GRADIENTS\] on the device: (\d+) add, (\d+) matmul, (\d+) gelu, (\d+) layer_norm, (\d+) column sums; (\d+) gradients downloaded")
 
 # name -> (variable the third run sets, variables all three runs set, label, evidence pattern, evidence description)
 SWITCHES = {
@@ -38,7 +38,7 @@ SWITCHES = {
                        "{0} optimizer results kept on the device, {1} downloaded later for {2} parameters"),
     "device-gradients": ("TENSORLANG_DEVICE_GRADIENTS",
                          {"TENSORLANG_GPU_BACKWARD_REUSE": "1", "TENSORLANG_DEVICE_WEIGHTS": "1"}, "device gradients",
-                         GRADIENTS_LINE, "on the device: {0} add, {1} matmul, {2} gelu; {3} gradients downloaded"),
+                         GRADIENTS_LINE, "on the device: {0} add, {1} matmul, {2} gelu, {3} layer_norm, {4} column sums; {5} gradients downloaded"),
 }
 REMOVED = ("TENSORLANG_GPU_BACKWARD_CHECK", "TENSORLANG_GPU_BACKWARD_REUSE", "TENSORLANG_HOST_SYNC",
            "TENSORLANG_DEVICE_WEIGHTS", "TENSORLANG_POISON_HOST", "TENSORLANG_DEVICE_GRADIENTS")

@@ -1,13 +1,18 @@
-"""TENSORLANG_DEVICE_GRADIENTS (v0.5.14): the `add`, `matmul` and `gelu` gradients and its bookkeeping stay on the device.
+"""TENSORLANG_DEVICE_GRADIENTS (v0.5.14): the `add`, `matmul`, `gelu` and `layer_norm` gradients and its bookkeeping stay on the device.
 
 The device is a NumPy stand-in that counts the gradient downloads; the autograd and both backward sites of the executor are
-the real ones. Results must be byte for byte those of the host path. No GPU is used, so the kernels are not tested here:
-tools/compare_reuse.py --switch device-gradients does that.
+the real ones. Results must be byte for byte those of the host path. No GPU is used. The layer_norm kernel's source is also compiled for the host (g++) and compared with NumPy byte for byte;
+tools/compare_reuse.py --switch device-gradients checks all the kernels on a GPU.
 
     python3 -m unittest discover -s tests/python -v
 """
+import ctypes
+import math
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -18,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from tensorlang import device_gradients as dg, device_weights  # noqa: E402
+from tensorlang import device_gradients as dg, device_weights, gpu_backward  # noqa: E402
 from tensorlang.autograd import ComputationGraph  # noqa: E402
 from test_loop_load import executor_module, make_harness  # noqa: E402
 
@@ -68,7 +73,23 @@ class Device:
             c.data[z * sc:z * sc + M * N] = ((A.T if ta else A)[:M, :K] @ (B.T if tb else B)[:K, :N] + F32(0)).reshape(-1)
 
     def gelu_backward(self, x, dy, dx, n):
-        dx.data[:n] = dy.data[:n] * (x.data[:n] > 0) + F32(0)       # not gelu: it only has to be the same both ways
+        v = x.data[:n].astype(np.float64)
+        cdf = 0.5 * (1 + np.vectorize(math.erf)(v / math.sqrt(2)))
+        pdf = np.exp(-0.5 * v * v) / math.sqrt(2 * math.pi)
+        dx.data[:n] = (dy.data[:n] * (cdf + v * pdf) + F32(0)).astype(F32)
+
+    def layer_norm_backward(self, x, dy, mean, sd, pw, scratch, dx, rows, n):
+        a, g = x.data[:rows * n].reshape(rows, n), dy.data[:rows * n].reshape(rows, n)
+        m, s, p = [b.data[:rows].reshape(rows, 1) for b in (mean, sd, pw)]
+        gv = np.sum(g * (a - m) * F32(-0.5) * p, axis=-1, keepdims=True)
+        gm = np.sum(g * -1 / s, axis=-1, keepdims=True) + gv * np.sum(-2 * (a - m), axis=-1, keepdims=True) / n
+        dx.data[:rows * n] = (g / s + gv * 2 * (a - m) / n + gm / n + F32(0)).reshape(-1)
+
+    def column_sum(self, a, out, rows, cols):
+        total = a.data[:rows * cols].reshape(rows, cols)[0].copy()
+        for i in range(1, rows):
+            total = total + a.data[:rows * cols].reshape(rows, cols)[i]
+        self._write(out, total + F32(0))
 
     def _write(self, out, values):
         self.writes.append(out)
@@ -164,16 +185,32 @@ class AutogradTests(unittest.TestCase):
         out = dg.contribution(Device(), "s", np.array([-0.0, 1.0], F32))
         self.assertEqual(np.signbit(np.asarray(out)).tolist(), [False, False])
 
-    def test_a_broadcast_input_takes_the_host_path(self):
-        a, bias = self.abc[0], np.ones(4, F32)
-        s = a + bias
-        values = {"a": a, "bias": bias, "s": s, "zero": np.zeros_like(s), "loss": np.asarray(np.mean(s ** 2), F32)}
+    def broadcast(self, on, shape, bias_shape):
+        rng = np.random.default_rng(4)
+        x, bias = rng.standard_normal(shape).astype(F32), rng.standard_normal(bias_shape).astype(F32)
+        s = x + bias
+        values = {"a": x, "bias": bias, "s": s, "zero": np.zeros_like(s), "loss": np.asarray(np.mean(s ** 2), F32)}
         nodes = [("add", "s", ("a", "bias")), ("mse_loss", "loss", ("s", "zero"))]
-        host, _ = run_graph(False, nodes, values, {"a", "bias"})
-        graph, device = run_graph(True, nodes, values, {"a", "bias"})
-        self.assertEqual(device.cuda.downloads, [12])               # once, to be summed over the rows
-        self.assertFalse(dg.is_gradient(graph.gradients["bias"]))
+        return run_graph(on, nodes, values, {"a", "bias"})
+
+    def test_the_bias_of_an_add_is_summed_over_the_rows_on_the_device(self):
+        dg.reset()
+        host, _ = self.broadcast(False, (64, 16), (16,))
+        graph, device = self.broadcast(True, (64, 16), (16,))
+        self.assertEqual(device.cuda.downloads, [])
+        self.assertTrue(dg.is_gradient(graph.gradients["bias"]))
+        self.assertEqual(dg.STATS["column_sum"], 1)
         self.assertEqual(bytes_of(graph.gradients), bytes_of(host.gradients))
+
+    def test_other_broadcasts_take_the_host_path(self):
+        for shape, bias_shape in (((64, 1), (1,)), ((3, 4, 5), (5,)), ((6, 5), (1, 5)), ((6, 5), ())):
+            with self.subTest(shape=shape, bias=bias_shape):
+                dg.reset()
+                host, _ = self.broadcast(False, shape, bias_shape)
+                graph, device = self.broadcast(True, shape, bias_shape)
+                self.assertEqual(dg.STATS["column_sum"], 0)
+                self.assertFalse(dg.is_gradient(graph.gradients["bias"]))
+                self.assertEqual(bytes_of(graph.gradients), bytes_of(host.gradients))
 
     def test_the_zero_skip_test_of_a_device_gradient_is_a_flag_with_numpys_answer(self):
         device = Device()
@@ -255,6 +292,126 @@ class MatmulGeluTests(unittest.TestCase):
         graph, device = self.graph(False)
         self.assertEqual(len(device.cuda.downloads), 5)         # two per matmul, one for gelu
         self.assertFalse(any(dg.is_gradient(g) for g in graph.gradients.values()))
+
+
+class LayerNormTests(unittest.TestCase):
+    def graph(self, on, shape, eps=1e-5):
+        rng = np.random.default_rng(2)
+        x = rng.standard_normal(shape).astype(F32)
+        y = x + x
+        z = y
+        values = {"x": x, "y": y, "n": z, "zero": np.zeros_like(x), "loss": np.asarray(np.mean(z ** 2), F32)}
+        nodes = [("add", "y", ("x", "x")), ("layer_norm", "n", ("y",)), ("mse_loss", "loss", ("n", "zero"))]
+        return run_graph(on, nodes, values, {"x"})
+
+    def test_it_feeds_the_add_before_it_without_a_download(self):
+        dg.reset()
+        host, _ = self.graph(False, (3, 16))
+        graph, device = self.graph(True, (3, 16))
+        self.assertEqual(device.cuda.downloads, [])
+        self.assertTrue(dg.is_gradient(graph.gradients["x"]))
+        self.assertEqual((dg.STATS["layer_norm"], dg.STATS["add"]), (1, 1))
+        self.assertEqual(bytes_of(graph.gradients), bytes_of(host.gradients))
+
+    def test_the_per_row_values_sent_to_the_kernel_are_numpys_expressions_bit_for_bit(self):
+        graph, device = self.graph(True, (64, 256))
+        y = graph.tensors["y"]
+        var = y.var(axis=-1, keepdims=True)
+        for name, expected in (("mean", y.mean(axis=-1, keepdims=True)), ("sd", np.sqrt(var + 1e-5)),
+                               ("pw", (var + 1e-5) ** -1.5)):
+            with self.subTest(name):
+                self.assertEqual(sum(u.tobytes() == expected.tobytes() for u in device.uploads), 1)
+
+    def test_another_axis_stays_on_the_host(self):
+        dg.reset()
+        values = {"x": np.ones((3, 4), F32), "n": np.ones((3, 4), F32), "zero": np.zeros((3, 4), F32),
+                  "loss": np.asarray(1.0, F32)}
+        device = Device()
+        with switches(True), mock.patch("tensorlang.gpu_backward._get_device", return_value=device):
+            graph = ComputationGraph()
+            graph.grad_device = device
+            graph.add_operation("layer_norm", "n", ["x"], {"axis": 0})
+            graph.add_operation("mse_loss", "loss", ["n", "zero"], {})
+            for name, value in values.items():
+                graph.register_tensor(name, value, name == "x")
+            graph.backward("loss")
+        self.assertEqual(dg.STATS["layer_norm"], 0)
+        self.assertFalse(dg.is_gradient(graph.gradients["x"]))
+
+
+@unittest.skipUnless(shutil.which("g++"), "needs g++")
+class KernelTests(unittest.TestCase):
+    """The CUDA source itself, run on the host one thread at a time, against NumPy."""
+
+    @classmethod
+    def setUpClass(cls):
+        source = gpu_backward.SOURCE
+        start = source.index("// TENSORLANG_DEVICE_GRADIENTS: layer_norm")
+        kernel = source[start:source.index("// end layer_norm")]
+        columns = source[source.index("// TENSORLANG_DEVICE_GRADIENTS: a.sum(axis=0)"):source.index("// end column_sum")]
+        shim = """#include <stddef.h>
+#define __global__
+#define __device__
+static inline float __fadd_rn(float a, float b) { return a + b; }
+static inline float __fsub_rn(float a, float b) { return a - b; }
+static inline float __fmul_rn(float a, float b) { return a * b; }
+static inline float __fdiv_rn(float a, float b) { return a / b; }
+struct Index { int x; } blockIdx, blockDim, threadIdx;
+extern "C" {            // as pycuda wraps a SourceModule
+""" + kernel + columns + """
+void column_sums(const float* a, float* out, int rows, int cols) {
+    for (int j = 0; j < cols; ++j) {
+        blockIdx.x = j; blockDim.x = 1; threadIdx.x = 0;
+        column_sum(a, out, rows, cols);
+    }
+}
+void run(const float* x, const float* dy, const float* mean, const float* sd, const float* pw, float* scratch, float* dx,
+         int rows, int n) {
+    for (int r = 0; r < rows; ++r) {
+        blockIdx.x = r; blockDim.x = 1; threadIdx.x = 0;
+        layer_norm_backward(x, dy, mean, sd, pw, scratch, dx, rows, n);
+    }
+}
+}
+"""
+        cls.tmp = tempfile.TemporaryDirectory()
+        cpp, so = Path(cls.tmp.name) / "k.cpp", Path(cls.tmp.name) / "k.so"
+        cpp.write_text(shim)
+        subprocess.run(["g++", "-O2", "-ffp-contract=off", "-shared", "-fPIC", str(cpp), "-o", str(so)], check=True)
+        cls.lib = ctypes.CDLL(str(so))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_column_sum_matches_numpy_byte_for_byte(self):
+        rng = np.random.default_rng(5)
+        for rows, cols in ((1, 5), (2, 3), (7, 16), (64, 256), (129, 7), (1000, 33), (4096, 8), (64, 2)):
+            with self.subTest(rows=rows, cols=cols):
+                a = (rng.standard_normal((rows, cols)) * 10.0 ** rng.integers(-3, 4, (rows, cols))).astype(F32)
+                a[0, 0] = -0.0
+                out = np.empty(cols, F32)
+                self.lib.column_sums(a.ctypes.data_as(ctypes.c_void_p), out.ctypes.data_as(ctypes.c_void_p), rows, cols)
+                self.assertEqual(out.tobytes(), (np.zeros(cols, F32) + a.sum(axis=0)).tobytes())
+
+    def test_layer_norm_matches_numpy_byte_for_byte(self):
+        rng = np.random.default_rng(3)
+        pointer = lambda a: a.ctypes.data_as(ctypes.c_void_p)
+        for n in (1, 7, 8, 9, 64, 128, 129, 256, 257, 1000, 4096):
+            with self.subTest(n=n):
+                x = (rng.standard_normal((5, n)) * 10.0 ** rng.integers(-2, 3, (5, n))).astype(F32)
+                og = (rng.standard_normal((5, n)) * 10.0 ** rng.integers(-4, 2, (5, n))).astype(F32)
+                graph = ComputationGraph()
+                graph.add_operation("layer_norm", "y", ["x"], {})
+                graph.tensors["x"], graph.gradients["x"] = x, np.zeros_like(x)
+                with switches(False):
+                    graph._backward_layer_norm(graph.nodes[0], og)
+                var = x.var(axis=-1, keepdims=True)
+                rows = [np.ascontiguousarray(a, F32) for a in
+                        (x.mean(axis=-1, keepdims=True), np.sqrt(var + 1e-5), (var + 1e-5) ** -1.5)]
+                scratch, out = np.empty_like(x), np.empty_like(x)
+                self.lib.run(pointer(x), pointer(og), *[pointer(a) for a in rows], pointer(scratch), pointer(out), 5, n)
+                self.assertEqual(out.tobytes(), graph.gradients["x"].tobytes())
 
 
 class ExecutorTests(unittest.TestCase):
