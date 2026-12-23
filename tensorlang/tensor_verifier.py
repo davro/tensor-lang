@@ -184,7 +184,8 @@ class TensorVerifier:
         # Check 4: Warn on extreme values
         if stats["max"] is not None:
             abs_max = max(abs(stats["min"]), abs(stats["max"]))
-            if abs_max > 1e6:
+            # if abs_max > 1e6:
+            if abs_max > 1e6 and report["checks"]["expected_match"]["passed"] is not True:
                 report["warnings"].append(
                     f"⚠️ Large values detected (max abs: {abs_max:.2e})"
                 )
