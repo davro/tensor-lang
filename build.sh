@@ -128,19 +128,28 @@ if (( INSTALL )); then
     pip install pytest
     pip install gguf
 
-    # gmx charts
-    #pip install yfinance
-
-    # tradingbot
-    pip install dotenv
-    pip install eth-account
-    pip install web3-ethereum-defi
-
     pip freeze > requirements.txt
 
     echo "=== requirements.txt updated ==="
 
     status=$?
+
+    # Optional: NCCL, only useful with two or more GPUs. A failure here does not fail the install.
+    gpus=$(nvidia-smi -L 2>/dev/null | grep -c '^GPU ')
+    nccl_lib="$HOME/.local/share/tensorlang/nccl/build/lib/libnccl.so.2"
+    nccl_script="$(dirname "${BASH_SOURCE[0]}")/tools/build_nccl.sh"
+    if (( gpus >= 2 )) && [[ ! -e "$nccl_lib" ]]; then
+        echo "=== Found $gpus GPUs ==="
+        if [[ -t 0 ]]; then
+            printf "Build NCCL for faster multi-GPU training (--ddp)? [y/N] "
+            read -r reply
+            if [[ "$reply" =~ ^[Yy] ]]; then
+                bash "$nccl_script" || echo "NCCL build failed; --ddp will use TCP."
+            fi
+        else
+            echo "To build NCCL for faster --ddp, run: bash $nccl_script"
+        fi
+    fi
     if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
         exit "$status"
     else
